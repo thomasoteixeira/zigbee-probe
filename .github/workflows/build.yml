@@ -53,7 +53,10 @@ jobs:
           python -m esptool --chip esp32c6 merge-bin \
             -o dist/zigprobe-c6-merged.bin --flash-mode dio --flash-size 4MB \
             0x0 $B/bootloader.bin 0x8000 $B/partitions.bin 0x10000 $B/firmware.bin
-          cp cardputer/.pio/build/cardputer_adv/firmware.bin dist/CARDPUTER-zigbee-field.bin
+          # imagem completa (bootloader + tabela + app em 0x10000), igual aos firmwares
+          # que o Launcher instala sem problema
+          cp cardputer/.pio/build/cardputer_adv/firmware.factory.bin dist/CARDPUTER-zigbee-field.bin
+          python -m esptool image-info cardputer/.pio/build/cardputer_adv/firmware.bin | grep -iE "valid|Chip ID"
           mv dist/zigprobe-c6-merged.bin dist/C6-zigprobe-gravar-pelo-Mac-0x0.bin
           P="pkg/zigbee-field-v$V"
           mkdir -p "$P/1-Cardputer-copiar-para-SD-firmwares" "$P/2-C6-gravar-pelo-Mac" "$P/3-SD-raiz"
