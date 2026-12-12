@@ -53,11 +53,14 @@ jobs:
           python ~/.platformio/packages/tool-esptoolpy/esptool.py --chip esp32c6 merge_bin \
             -o dist/zigprobe-c6-merged.bin --flash_mode dio --flash_size 4MB \
             0x0 $B/bootloader.bin 0x8000 $B/partitions.bin 0x10000 $B/firmware.bin
-          cp cardputer/.pio/build/cardputer_adv/firmware.bin dist/zigbee-field-cardputer.bin
-          mkdir -p pkg/zigbee-field-v$V/firmwares
-          cp dist/*.bin pkg/zigbee-field-v$V/firmwares/
-          cp -r sd pkg/zigbee-field-v$V/SD
-          cp README.md pkg/zigbee-field-v$V/
+          cp cardputer/.pio/build/cardputer_adv/firmware.bin dist/CARDPUTER-zigbee-field.bin
+          mv dist/zigprobe-c6-merged.bin dist/C6-zigprobe-gravar-pelo-Mac-0x0.bin
+          P="pkg/zigbee-field-v$V"
+          mkdir -p "$P/1-Cardputer-copiar-para-SD-firmwares" "$P/2-C6-gravar-pelo-Mac" "$P/3-SD-raiz"
+          cp dist/CARDPUTER-zigbee-field.bin "$P/1-Cardputer-copiar-para-SD-firmwares/"
+          cp dist/C6-zigprobe-gravar-pelo-Mac-0x0.bin "$P/2-C6-gravar-pelo-Mac/"
+          cp -r sd/zigbee "$P/3-SD-raiz/"
+          cp README.md "$P/"
           (cd pkg && zip -qr ../dist/zigbee-field-v$V.zip zigbee-field-v$V)
           (cd dist && sha256sum *.bin > SHA256SUMS.txt)
           ls -la dist
@@ -76,7 +79,7 @@ jobs:
             gh release upload "$TAG" dist/* --clobber
           else
             gh release create "$TAG" dist/* --title "Zigbee Field v${VERSION}" \
-              --notes "Build ${GITHUB_SHA::7} (run ${GITHUB_RUN_NUMBER}). Grave zigprobe-c6-merged.bin no C6 em 0x0; copie zigbee-field-cardputer.bin para o SD e instale pelo Launcher."
+              --notes "Build ${GITHUB_SHA::7} (run ${GITHUB_RUN_NUMBER}). CARDPUTER-*.bin vai no SD e se instala pelo Launcher. C6-*.bin NAO vai no Cardputer: grave no XIAO C6 pelo Mac (esptool-js, endereco 0x0)."
           fi
 
       - name: Publica log de erro no branch ci-logs
