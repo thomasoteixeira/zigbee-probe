@@ -33,7 +33,7 @@ jobs:
           key: pio-${{ runner.os }}-${{ hashFiles('**/platformio.ini') }}
 
       - name: Instala PlatformIO
-        run: pip install -U platformio
+        run: pip install -U platformio esptool
 
       - name: Compila C6 (ZigProbe)
         working-directory: c6-probe
@@ -50,8 +50,8 @@ jobs:
           echo "VERSION=$V" >> $GITHUB_ENV
           B=c6-probe/.pio/build/xiao_c6
           mkdir -p dist
-          python ~/.platformio/packages/tool-esptoolpy/esptool.py --chip esp32c6 merge_bin \
-            -o dist/zigprobe-c6-merged.bin --flash_mode dio --flash_size 4MB \
+          python -m esptool --chip esp32c6 merge-bin \
+            -o dist/zigprobe-c6-merged.bin --flash-mode dio --flash-size 4MB \
             0x0 $B/bootloader.bin 0x8000 $B/partitions.bin 0x10000 $B/firmware.bin
           cp cardputer/.pio/build/cardputer_adv/firmware.bin dist/CARDPUTER-zigbee-field.bin
           mv dist/zigprobe-c6-merged.bin dist/C6-zigprobe-gravar-pelo-Mac-0x0.bin
@@ -90,7 +90,7 @@ jobs:
           git config user.name "ci"
           git config user.email "ci@users.noreply.github.com"
           git fetch origin ci-logs && git checkout ci-logs || git checkout --orphan ci-logs
-          git rm -rf . >/dev/null 2>&1
+          git rm -rf --quiet . >/dev/null 2>&1; git clean -fdxq
           cp /tmp/logs/* . 2>/dev/null
           echo "run ${GITHUB_RUN_NUMBER} sha ${GITHUB_SHA}" > LAST_FAILURE.txt
           git add -A && git commit -m "falha run ${GITHUB_RUN_NUMBER}" && git push -f origin ci-logs
