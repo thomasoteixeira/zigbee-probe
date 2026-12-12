@@ -1,0 +1,2 @@
+channel=25
+pan=238b

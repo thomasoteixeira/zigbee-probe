@@ -1,0 +1,93 @@
+name: zigbee-field
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "c6-probe/**"
+      - "cardputer/**"
+      - "sd/**"
+      - "VERSION"
+      - ".github/workflows/build.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Cache PlatformIO
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.platformio
+            ~/.cache/pip
+          key: pio-${{ runner.os }}-${{ hashFiles('**/platformio.ini') }}
+
+      - name: Instala PlatformIO
+        run: pip install -U platformio
+
+      - name: Compila C6 (ZigProbe)
+        working-directory: c6-probe
+        run: pio run 2>&1 | tee ../build-c6.log; exit ${PIPESTATUS[0]}
+
+      - name: Compila Cardputer
+        working-directory: cardputer
+        run: pio run 2>&1 | tee ../build-cardputer.log; exit ${PIPESTATUS[0]}
+
+      - name: Monta pacote
+        run: |
+          set -e
+          V=$(cat VERSION)
+          echo "VERSION=$V" >> $GITHUB_ENV
+          B=c6-probe/.pio/build/xiao_c6
+          mkdir -p dist
+          python ~/.platformio/packages/tool-esptoolpy/esptool.py --chip esp32c6 merge_bin \
+            -o dist/zigprobe-c6-merged.bin --flash_mode dio --flash_size 4MB \
+            0x0 $B/bootloader.bin 0x8000 $B/partitions.bin 0x10000 $B/firmware.bin
+          cp cardputer/.pio/build/cardputer_adv/firmware.bin dist/zigbee-field-cardputer.bin
+          mkdir -p pkg/zigbee-field-v$V/firmwares
+          cp dist/*.bin pkg/zigbee-field-v$V/firmwares/
+          cp -r sd pkg/zigbee-field-v$V/SD
+          cp README.md pkg/zigbee-field-v$V/
+          (cd pkg && zip -qr ../dist/zigbee-field-v$V.zip zigbee-field-v$V)
+          (cd dist && sha256sum *.bin > SHA256SUMS.txt)
+          ls -la dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: zigbee-field-${{ env.VERSION }}-${{ github.run_number }}
+          path: dist/*
+
+      - name: Publica release (uma por VERSION, assets sempre atualizados)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="zigbee-field-v${VERSION}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* --title "Zigbee Field v${VERSION}" \
+              --notes "Build ${GITHUB_SHA::7} (run ${GITHUB_RUN_NUMBER}). Grave zigprobe-c6-merged.bin no C6 em 0x0; copie zigbee-field-cardputer.bin para o SD e instale pelo Launcher."
+          fi
+
+      - name: Publica log de erro no branch ci-logs
+        if: failure()
+        run: |
+          set +e
+          mkdir -p /tmp/logs && cp build-*.log /tmp/logs/ 2>/dev/null
+          git config user.name "ci"
+          git config user.email "ci@users.noreply.github.com"
+          git fetch origin ci-logs && git checkout ci-logs || git checkout --orphan ci-logs
+          git rm -rf . >/dev/null 2>&1
+          cp /tmp/logs/* . 2>/dev/null
+          echo "run ${GITHUB_RUN_NUMBER} sha ${GITHUB_SHA}" > LAST_FAILURE.txt
+          git add -A && git commit -m "falha run ${GITHUB_RUN_NUMBER}" && git push -f origin ci-logs

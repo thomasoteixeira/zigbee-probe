@@ -1,0 +1,74 @@
+ieee,nwk,type,label,name
+0x7cc6b6fffec9d607,0000,C,COORDENADOR,Coordenador (Sonoff)
+0xa4c1388ca44d58b5,d1d5,R,Escrit Int,[Escritorio] Interruptor
+0xa4c138ac817eeca7,90b8,R,Master Int Porta,[Suite Master] Interruptor Porta
+0xa4c138f6789f488b,41a3,R,Master Int Princ,[Suite Master] Interruptor Principal
+0xa4c138df67873767,c80c,R,Master Int Varanda,[Suite Master] Interruptor Varanda
+0xa4c138a2b094082a,3fa6,R,SuiteSup Int Porta,[Suite Superior] Interruptor Porta
+0xa4c1386695ed47e2,9192,R,Mezan Int Escada Sup,[Mezanino] Interruptor Escada Superior
+0xa4c138fd3b0f0bc0,d644,R,Lagoa Int Varanda,[Suite Lagoa] Interruptor Varanda
+0xa4c138a2346aa8a4,adfb,R,Lagoa Int Porta,[Suite Lagoa] Interruptor Porta
+0xa4c13815a64119f3,b957,R,CorrTer Int Fundo,[Corredor Terreo] Interruptor Fundo
+0xa4c138c888a90c14,a0c9,R,Pomar Int Cama Esq,[Suite Pomar] Interruptor Cama Esquerda
+0xa4c138bb8d54eba6,5d6a,R,Lagoa mmW Banh,[Suite Lagoa] Sensor Presenca Banheiro
+0xa4c1382a7f3c9b50,312d,R,Lagoa mmW,[Suite Lagoa] Sensor Presenca
+0xa4c1387908f140be,30ad,R,Pomar mmW,[Suite Pomar] Sensor Presenca
+0xa4c1388c2088309e,cf25,R,Lavand mmW,[Lavanderia] Sensor Presenca
+0xa4c1385c12366035,1bc9,R,Cozinha mmW,[Cozinha] Sensor Presenca
+0xa4c13806bd6cb1c6,e27f,R,Sala mmW,[Sala] Sensor Presenca
+0xa4c13861ad2f76d0,d287,R,Lavabo mmW,[Lavabo] Sensor Presenca
+0xa4c1385741131c63,7e6b,R,Mezan mmW,[Mezanino] Sensor Presenca
+0xa4c138769e8fd2ba,7b4f,R,Escrit mmW,[Escritorio] Sensor Presenca
+0xa4c138b9e50622df,7423,R,Master mmW Banh,[Suite Master] Sensor Presenca Banheiro
+0xa4c1387874f46140,26e7,R,Master mmW,[Suite Master] Sensor Presenca
+0xa4c138b0a97acec8,2431,R,SuiteSup mmW,[Suite Superior] Sensor Presenca
+0xa4c13810154d4b69,ac7a,R,Lagoa Int Cama Dir,[Suite Lagoa] Interruptor Cama Direita
+0xa4c138314a23ba62,4157,R,SuiteSup Int Banh Tom,[Suite Superior] Interruptor Banheiro Tomada
+0xa4c138ce21498547,56dd,R,SuiteSup Int Banh,[Suite Superior] Interruptor Banheiro
+0xa4c138e1e26f05d8,25ff,R,Master Int Banh,[Suite Master] Interruptor Banheiro
+0xa4c138fcf5a4f260,b717,R,Master Int Cama Dir,[Suite Master] Interruptor Cama Direita
+0xa4c138ac4850f3eb,9576,R,Master Int Cama Esq,[Suite Master] Interruptor Cama Esquerda
+0xa4c1383fdf46fbde,0d7f,R,Mezan Int Corr Sup,[Mezanino] Interruptor Corredor Superior
+0xa4c1385c3397e810,d32e,R,Mezan Int Banh Sup Tom,[Mezanino] Interruptor Banheiro Superior Tomada
+0xa4c138e97d7bf5ad,44ed,R,Mezan Int Banh,[Mezanino] Interruptor Banheiro
+0xa4c138e1cfba2955,8b0f,R,Pomar Int Banh,[Suite Pomar] Interruptor Banheiro
+0xa4c138019a80fe1a,466c,R,Pomar Int Banh Tom,[Suite Pomar] Interruptor Banheiro Tomada
+0xa4c138a396450334,da7e,R,Lagoa Int Cama Esq,[Suite Lagoa] Interruptor Cama Esquerda
+0xa4c1388d0fd3e827,24e7,R,CorrTer Int Princ,[Corredor Terreo] Interruptor Principal
+0xa4c138da66725d24,dea6,R,Lavand Int Porta Int,[Lavanderia] Interruptor Porta Interna
+0xa4c13808704828a0,410d,R,Lavand Int Porta Ext,[Lavanderia] Interruptor Porta Externa
+0xa4c138f9fc2c1caf,7705,R,Sala Int Escada Inf,[Sala] Interruptor Escada Inferior
+0xa4c138672f20849f,9f93,R,Sala Int,[Sala] Interruptor
+0xa4c1386c2b1e887b,2c2a,R,Gourmet Int,[Area Gourmet] Interruptor
+0xa4c138752f100fa6,4348,R,Lavabo Int,[Lavabo] Interruptor
+0xa4c138a768045595,c901,E,Lagoa Temp,[Suite Lagoa] Sensor Temperatura
+0xa4c1386948c787f3,16c9,E,Mezan Temp,[Mezanino] Sensor Temperatura
+0xa4c138e4665d5373,5b7f,E,Escrit Temp,[Escritorio] Sensor Temperatura
+0xa4c1386566bc0e90,a168,E,Master Temp,[Suite Master] Sensor Temperatura
+0xa4c138c46ca63133,316b,E,Sala Temp,[Sala] Sensor Temperatura
+0xa4c1383f71476f3d,e67d,E,Lavand Temp,[Lavanderia] Sensor Temperatura
+0xa4c13800b0da769e,5232,E,Gourmet Temp,[Area Gourmet] Sensor Temperatura
+0xcc86ecfffeba95d4,2b5b,E,Sala Porta Princ,[Sala] Sensor Porta Principal
+0xa4c138971c7c37ac,dd9a,E,Lavand Porta,[Lavanderia] Sensor Porta
+0xcc86ecfffeba95f1,82ca,E,Lagoa Porta Dir,[Suite Lagoa] Sensor Porta Direita
+0xcc86ecfffeba9584,890d,E,Lagoa Porta Esq,[Suite Lagoa] Sensor Porta Esquerda
+0xb4e3f9fffe0a0c79,8e6e,E,Pomar Janela Esq,[Suite Pomar] Sensor Janela Esquerda
+0xb4e3f9fffe130f36,75a6,E,Pomar Janela Dir,[Suite Pomar] Sensor Janela Direita
+0xcc86ecfffeba9d89,7c6a,E,Gourmet Porta Fundos M,[Area Gourmet] Sensor Porta Fundos Meio
+0xcc86ecfffeba95cf,6275,E,Gourmet Porta Fundos E,[Area Gourmet] Sensor Porta Fundos Esquerda
+0xb4e3f9fffe07e693,98b1,E,Gourmet Porta Fundos D,[Area Gourmet] Sensor Porta Fundos Direita
+0xcc86ecfffeba9d60,ccd1,E,Gourmet Porta Lat Esq,[Area Gourmet] Sensor Porta Lateral Esquerda
+0xb4e3f9fffe0a0e54,123d,E,Gourmet Porta Lat Dir,[Area Gourmet] Sensor Porta Lateral Direita
+0xa4c138f38b40a826,61b0,R,Lagoa Int Banh Tom,[Suite Lagoa] Interruptor Banheiro Tomada
+0xa4c1381e9a4ee578,c5c2,R,Lagoa Int Banh Porta,[Suite Lagoa] Interruptor Banheiro Porta
+0xa4c13838eeac4d0a,8fd9,E,Cozinha Temp,[Cozinha] Sensor Temperatura
+0xa4c138c069d2bc9f,7402,E,Controle Zigbee,Controle Zigbee
+0xa4c138575b49320d,4f5a,E,Pomar Temp,[Suite Pomar] Sensor Temperatura
+0xa4c13886c0b95e2e,d4c0,R,Pomar Int Cama Dir,[Suite Pomar] Interruptor Cama Direita
+0xa4c13853852765b3,32d9,R,SuiteSup Int Cama Esq,[Suite Superior] Interruptor Cama Esquerda
+0xa4c13891b6fb0d0f,f113,E,SuiteSup Temp,[Suite Superior] Sensor Temperatura
+0xa4c13865b5d5fb60,a506,R,SuiteSup Int Cama Dir,[Suite Superior] Interruptor Cama Direita
+0xa4c138afd818147f,4e9d,R,CasaMaq Refletores,[Casa de Maquinas] Refletores
+0xa4c138d8736de4ff,----,R,Pomar Int Porta,[Suite Pomar] Interruptor Porta
+0xa4c13844ad9dfc7c,----,R,Cozinha Int,[Cozinha] Interruptor
+0xa4c1382c73be563e,----,R,Gourmet Int Luzes Lago,[Area Gourmet] Interruptor Luzes Lagoa
