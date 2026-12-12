@@ -85,6 +85,16 @@ jobs:
               --notes "Build ${GITHUB_SHA::7} (run ${GITHUB_RUN_NUMBER}). CARDPUTER-*.bin vai no SD e se instala pelo Launcher. C6-*.bin NAO vai no Cardputer: grave no XIAO C6 pelo Mac (esptool-js, endereco 0x0)."
           fi
 
+      - name: Guarda binarios no branch builds (para analise)
+        run: |
+          set -e
+          mkdir -p /tmp/b && cp dist/*.bin dist/SHA256SUMS.txt /tmp/b/
+          cp cardputer/.pio/build/cardputer_adv/firmware.bin /tmp/b/cardputer-app-only.bin
+          python -m esptool image-info /tmp/b/cardputer-app-only.bin > /tmp/b/image-info.txt 2>&1 || true
+          cd /tmp/b && git init -q -b builds && git add -A
+          git -c user.name=ci -c user.email=ci@users.noreply.github.com commit -qm "build ${GITHUB_RUN_NUMBER} ${GITHUB_SHA::7}"
+          git push -f "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}" builds
+
       - name: Publica log de erro no branch ci-logs
         if: failure()
         run: |
