@@ -1,6 +1,7 @@
 // TH Zigbee Field — Cardputer ADV + sonda ZigProbe (Seeed XIAO ESP32-C6)
 //
-// Telas (TAB alterna):
+// Menu em lista (v0.7): ; . escolhem, ENTER ou / abre, ` (ESC), DEL ou TAB voltam.
+// Telas:
 //   LIVE   quem o Cardputer esta ouvindo agora, ordenado por RSSI
 //   WALK   escolhe o ponto (points.txt) ou digita um nome, ENTER mede 30 s:
 //          nota, interferencia e quem gera o trafego (mmWave marcados)
@@ -39,7 +40,7 @@
 #include "espflash.h"
 #include "ghupdate.h"
 
-#define APP_VER "0.6.0"
+#define APP_VER "0.7.0"
 
 // ---------------------------------------------------------------- config
 static uint8_t  g_channel = 25;
@@ -859,35 +860,59 @@ static uint16_t rssiColor(int r) {
   return TFT_RED;
 }
 
-enum Screen { SCR_LIVE, SCR_WALK, SCR_PONTOS, SCR_SURVEY, SCR_LINK, SCR_ROUTER, SCR_SIST, SCR_N };
-static Screen g_scr = SCR_LIVE;
+enum Screen { SCR_LIVE, SCR_WALK, SCR_PONTOS, SCR_SURVEY, SCR_LINK, SCR_ROUTER, SCR_SIST, SCR_MENU, SCR_N };
+static Screen g_scr = SCR_MENU;
+
+// cores da interface
+static const uint16_t UI_BAR = 0x10A2;      // fundo das barras
+static const uint16_t UI_ACCENT = 0x05FF;   // ciano
+static const uint16_t UI_SEL = 0x1A6B;      // fundo do item escolhido
+
+static int g_batt = -1;
+static uint32_t g_battT = 0;
 
 static void drawHeader(const char *title) {
-  canvas.fillRect(0, 0, 240, 12, 0x18E3);
-  canvas.setTextColor(TFT_CYAN);
-  canvas.setCursor(3, 2);
+  if (!g_battT || millis() - g_battT > 10000) {
+    g_battT = millis();
+    g_batt = M5.Power.getBatteryLevel();
+  }
+  canvas.fillRect(0, 0, 240, 13, UI_BAR);
+  canvas.drawFastHLine(0, 13, 240, UI_ACCENT);
+  canvas.setTextColor(UI_ACCENT);
+  canvas.setCursor(4, 3);
   canvas.print(title);
-  canvas.setTextColor(TFT_WHITE);
-  bool alive = millis() - g_lastHb < 2500;
-  canvas.setCursor(70, 2);
-  canvas.printf("ch%d %3luf/s", g_channel, (unsigned long)g_fps);
-  canvas.setCursor(150, 2);
-  canvas.setTextColor(alive ? TFT_GREEN : TFT_RED);
-  if (!alive) canvas.print("C6 --");
-  else if (g_transport == T_ENOW) canvas.printf("ENOW%d", g_enowCh);
-  else canvas.print("C6 cabo");
   if (g_rawLog) {
     canvas.setTextColor(TFT_RED);
-    canvas.setCursor(190, 2);
+    canvas.setCursor(110, 3);
     canvas.print("REC");
   }
+  canvas.setTextColor(TFT_LIGHTGREY);
+  canvas.setCursor(134, 3);
+  canvas.printf("ch%d", g_channel);
+  // link com o C6: bolinha + texto
+  bool alive = millis() - g_lastHb < 2500;
+  canvas.fillCircle(164, 6, 3, alive ? TFT_GREEN : TFT_RED);
+  canvas.setTextColor(alive ? TFT_WHITE : TFT_DARKGREY);
+  canvas.setCursor(170, 3);
+  if (!alive) canvas.print("--");
+  else if (g_transport == T_ENOW) canvas.printf("EN%d", g_enowCh);
+  else canvas.print("cabo");
   canvas.setTextColor(g_sdOk ? TFT_DARKGREY : TFT_RED);
-  canvas.setCursor(214, 2);
+  canvas.setCursor(198, 3);
   canvas.print(g_sdOk ? "SD" : "!SD");
+  // bateria
+  int bx = 218, by = 3;
+  canvas.drawRect(bx, by, 17, 8, TFT_LIGHTGREY);
+  canvas.fillRect(bx + 17, by + 2, 2, 4, TFT_LIGHTGREY);
+  if (g_batt >= 0) {
+    uint16_t bc = g_batt > 40 ? TFT_GREEN : g_batt > 15 ? TFT_YELLOW : TFT_RED;
+    canvas.fillRect(bx + 2, by + 2, (13 * std::min(g_batt, 100)) / 100, 4, bc);
+  }
 }
 
 static void drawFooter(const char *txt) {
-  canvas.fillRect(0, 124, 240, 11, 0x18E3);
+  canvas.fillRect(0, 124, 240, 11, UI_BAR);
+  canvas.drawFastHLine(0, 123, 240, 0x2945);
   canvas.setTextColor(TFT_LIGHTGREY);
   canvas.setCursor(3, 126);
   if (g_status.length() && millis() < g_statusUntil) {
@@ -899,7 +924,7 @@ static void drawFooter(const char *txt) {
 }
 
 static void drawLive() {
-  drawHeader("LIVE");
+  drawHeader("AO VIVO");
   std::vector<int> idx;
   uint32_t now = millis();
   int routers = 0;
@@ -914,8 +939,9 @@ static void drawLive() {
   });
   canvas.setTextColor(TFT_LIGHTGREY);
   canvas.setCursor(3, 15);
-  canvas.printf("ouv %d rt %d ar %lu%%", (int)idx.size(), routers, (unsigned long)(g_airUs / 10000));
-  canvas.setCursor(140, 15);
+  canvas.printf("%dd %dr %luf/s ar%lu%%", (int)idx.size(), routers, (unsigned long)g_fps,
+                (unsigned long)(g_airUs / 10000));
+  canvas.setCursor(132, 15);
   if (g_wifiMonOn) {
     canvas.setTextColor(g_wifiPps > 300 ? TFT_ORANGE : TFT_MAGENTA);
     canvas.printf("WiFi%d %lup/s %d", g_wifiMonCh, (unsigned long)g_wifiPps, g_wifiMaxRssi);
@@ -942,7 +968,7 @@ static void drawLive() {
     canvas.setCursor(210, y);
     canvas.printf("%2lus", (unsigned long)((now - h.last) / 1000));
   }
-  drawFooter("TAB tela b beacon l log r reset w wifi");
+  drawFooter("b beacon l log r zera w wifi  ` volta");
 }
 
 // ---------------------------------------------------------------- walk
@@ -1251,7 +1277,7 @@ static void drawWalk() {
       canvas.setCursor(4, 44);
       canvas.print("sem points.txt: digite o nome");
     }
-    drawFooter("; . escolhe  ENTER mede 30s  TAB");
+    drawFooter("; . escolhe  ENTER mede 30s  ` volta");
   } else if (g_ws == W_CAPTURE) {
     uint32_t el = millis() - g_wStart;
     canvas.setTextColor(TFT_WHITE);
@@ -1386,7 +1412,7 @@ static void walkSaveNote() {
 static int g_phaseConfirm = 0;
 static uint32_t g_phaseConfirmT = 0;
 static void drawPontos() {
-  drawHeader("PONTOS");
+  drawHeader("MEDIR PONTO");
   canvas.setTextColor(g_baseline ? TFT_ORANGE : TFT_GREEN);
   canvas.setCursor(3, 15);
   canvas.printf("fase: %s", g_baseline ? "BASELINE (antes)" : "DEPOIS");
@@ -1428,7 +1454,7 @@ static void drawPontos() {
     drawFooter(g_baseline ? "b de novo: mudar para DEPOIS" : "b de novo: voltar p/ BASELINE");
   else {
     g_phaseConfirm = 0;
-    drawFooter("; . rola  b troca fase  TAB tela");
+    drawFooter("ENTER mede  n novo  b fase  ` volta");
   }
 }
 
@@ -1498,12 +1524,12 @@ static void runSurvey() {
 }
 
 static void drawSurvey() {
-  drawHeader("SURVEY");
+  drawHeader("INTERFERENCIA");
   if (!g_surveyHave) {
     canvas.setTextColor(TFT_WHITE);
     canvas.setCursor(3, 30);
     canvas.print("ENTER: mede energia nos canais\nZigbee 11-26 (C6) e depois as\nredes Wi-Fi por canal (S3).\n\nLeva ~6 s. O Cardputer fica\nparado durante a medicao.");
-    drawFooter("ENTER medir   TAB tela");
+    drawFooter("ENTER mede os canais  ` volta");
     return;
   }
   // barras: -100 dBm (vazio) .. -40 dBm (cheio)
@@ -1719,7 +1745,7 @@ static void abTick() {
 }
 
 static void drawLink() {
-  drawHeader("LINK");
+  drawHeader("LINK E TESTE A/B");
   int target = wifiChForZigbee(g_channel);
   canvas.setTextColor(TFT_WHITE);
   canvas.setCursor(3, 15);
@@ -1901,7 +1927,7 @@ static void drawProgress(const char *stage, uint32_t done, uint32_t total) {
   if (done < total && millis() - lastDraw < 150) return;
   lastDraw = millis();
   canvas.fillSprite(TFT_BLACK);
-  drawHeader("SIST");
+  drawHeader("ATUALIZAR / GRAVAR C6");
   canvas.setTextColor(TFT_WHITE);
   canvas.setCursor(3, 22);
   canvas.print(g_progTitle);
@@ -2070,7 +2096,7 @@ static void sistOpenWifiList() {
 }
 
 static void drawSist() {
-  drawHeader("SIST");
+  drawHeader("ATUALIZAR / GRAVAR C6");
   canvas.setTextColor(TFT_LIGHTGREY);
   if (g_si == SI_WIFI_LIST) {
     canvas.setCursor(3, 15);
@@ -2136,7 +2162,7 @@ static void drawSist() {
   canvas.setTextColor(g_siMsgColor);
   canvas.setCursor(3, 100);
   canvas.print(g_siMsg);
-  drawFooter("TAB tela");
+  drawFooter("` volta");
 }
 
 static void sistKeys(Keyboard_Class::KeysState &ks) {
@@ -2222,8 +2248,8 @@ static void drawRouter() {
   if (!g_isRouter) {
     canvas.setTextColor(TFT_LIGHTGREY);
     canvas.setCursor(3, 20);
-    canvas.print("Este C6 esta no app da sonda.\n\nPara virar router: tela SIST, tecla a\n(troca o app) ou t (grava o ZigRouter).\n\nO router fala pelo cabo (D6/D7).");
-    drawFooter("TAB tela");
+    canvas.print("Este C6 esta no app da sonda.\n\nPara virar router: Sistema > Atualizar,\ntecla a (troca o app) ou t (grava).\n\nO router fala pelo cabo (D6/D7).");
+    drawFooter("` volta");
     return;
   }
   bool alive = millis() - g_rtLastZ < 6000;
@@ -2306,6 +2332,230 @@ static void routerKeys(Keyboard_Class::KeysState &ks) {
   if (ks.enter && g_isRouter) rtSave();
 }
 
+// ------------------------------------------------------------- menu (v0.7)
+// Lista vertical: ; . escolhem, ENTER ou / abre, numero abre direto,
+// ` (ESC), DEL, TAB ou , voltam.
+enum MenuId { MENU_MAIN, MENU_SYS };
+static MenuId g_menu = MENU_MAIN;
+static int g_menuSel[2] = {0, 0};
+static int g_menuTop[2] = {0, 0};
+static const int MENU_ROWS = 5, MENU_H = 21, MENU_Y = 17;
+
+struct MenuRow { char icon; const char *title; String sub; uint16_t subColor; };
+
+static int liveCount() {
+  int n = 0;
+  uint32_t now = millis();
+  for (int i = 0; i < g_nh; i++) if (now - g_h[i].last < 60000 && g_h[i].rn) n++;
+  return n;
+}
+
+static void menuRows(std::vector<MenuRow> &r) {
+  r.clear();
+  if (g_menu == MENU_MAIN) {
+    int done = 0;
+    for (auto &p : g_pt) if ((g_baseline ? p.bScore : p.aScore) >= 0) done++;
+    r.push_back({'m', "Medir ponto", String(done) + "/" + g_pt.size() + (g_baseline ? " antes" : " depois"),
+                 g_baseline ? (uint16_t)TFT_ORANGE : (uint16_t)TFT_GREEN});
+    r.push_back({'l', "Ao vivo", String(liveCount()) + " disp", TFT_LIGHTGREY});
+    if (!g_isRouter) r.push_back({'r', "Router", "C6 e sonda", TFT_DARKGREY});
+    else if (g_rtState == "rede")
+      r.push_back({'r', "Router", String("rede LQI ") + g_rtBest,
+                   g_rtBest >= 150 ? (uint16_t)TFT_GREEN : g_rtBest >= 90 ? (uint16_t)TFT_YELLOW : (uint16_t)TFT_RED});
+    else r.push_back({'r', "Router", g_rtState, TFT_YELLOW});
+    r.push_back({'i', "Interferencia", g_edLastP50 > -128 ? String("ED ") + g_edLastP50 + " dBm" : String("canais 11-26"),
+                 TFT_LIGHTGREY});
+    bool newer = g_relOk && g_rel.version != APP_VER;
+    r.push_back({'s', "Sistema", newer ? String("nova v") + g_rel.version : String("v" APP_VER),
+                 newer ? (uint16_t)TFT_YELLOW : (uint16_t)TFT_DARKGREY});
+  } else {
+    r.push_back({'u', "Atualizar / gravar C6", g_c6App.startsWith("router") ? "C6 router" : "C6 sonda", TFT_DARKGREY});
+    r.push_back({'k', "Link e teste A/B", g_transport == T_ENOW ? String("ESP-NOW ") + g_enowCh
+                                          : g_transport == T_UART ? String("cabo") : String("sem C6"), TFT_DARKGREY});
+    r.push_back({'w', "Monitor Wi-Fi", g_wifiMonOn ? "ligado" : g_monUserOff ? "desligado" : "parado",
+                 g_wifiMonOn ? (uint16_t)TFT_GREEN : (uint16_t)TFT_DARKGREY});
+    r.push_back({'e', "Log bruto no SD", g_rawLog ? "gravando" : "desligado", g_rawLog ? (uint16_t)TFT_RED : (uint16_t)TFT_DARKGREY});
+    r.push_back({'f', "Fase", g_baseline ? "BASELINE" : "DEPOIS", g_baseline ? (uint16_t)TFT_ORANGE : (uint16_t)TFT_GREEN});
+    char nb[24];
+    snprintf(nb, sizeof(nb), "ch%d pan %04x", g_channel, g_pan);
+    r.push_back({'p', "Procurar rede", nb, TFT_DARKGREY});
+    r.push_back({'x', "Reiniciar", "", TFT_DARKGREY});
+  }
+}
+
+// icones simples (14x14) desenhados com primitivas
+static void drawIcon(char k, int cx, int cy, uint16_t c) {
+  switch (k) {
+    case 'm':   // alvo
+      canvas.drawCircle(cx, cy, 6, c); canvas.drawCircle(cx, cy, 3, c); canvas.fillCircle(cx, cy, 1, c); break;
+    case 'l':   // barras de sinal
+      for (int i = 0; i < 4; i++) canvas.fillRect(cx - 6 + i * 4, cy + 5 - i * 3, 3, 2 + i * 3, c);
+      break;
+    case 'r':   // router com antenas
+      canvas.fillRoundRect(cx - 6, cy + 1, 13, 5, 1, c);
+      canvas.drawLine(cx - 4, cy + 1, cx - 6, cy - 6, c); canvas.drawLine(cx + 4, cy + 1, cx + 6, cy - 6, c);
+      canvas.fillCircle(cx - 6, cy - 6, 1, c); canvas.fillCircle(cx + 6, cy - 6, 1, c);
+      break;
+    case 'i':   // raio
+      canvas.drawLine(cx + 2, cy - 7, cx - 3, cy, c); canvas.drawLine(cx - 3, cy, cx + 3, cy, c);
+      canvas.drawLine(cx + 3, cy, cx - 2, cy + 7, c); canvas.drawLine(cx + 3, cy - 7, cx - 2, cy, c);
+      break;
+    case 's':   // engrenagem
+      for (int a = 0; a < 8; a++) {
+        float t = a * 0.7854f;
+        canvas.fillCircle(cx + (int)roundf(6 * cosf(t)), cy + (int)roundf(6 * sinf(t)), 1, c);
+      }
+      canvas.drawCircle(cx, cy, 4, c); canvas.fillCircle(cx, cy, 1, c);
+      break;
+    case 'u':   // seta para baixo + bandeja
+      canvas.drawLine(cx, cy - 6, cx, cy + 2, c);
+      canvas.drawLine(cx - 3, cy - 1, cx, cy + 2, c); canvas.drawLine(cx + 3, cy - 1, cx, cy + 2, c);
+      canvas.drawLine(cx - 6, cy + 2, cx - 6, cy + 6, c); canvas.drawLine(cx - 6, cy + 6, cx + 6, cy + 6, c);
+      canvas.drawLine(cx + 6, cy + 6, cx + 6, cy + 2, c);
+      break;
+    case 'k':   // dois elos
+      canvas.drawRoundRect(cx - 7, cy - 3, 9, 6, 3, c); canvas.drawRoundRect(cx - 1, cy - 3, 9, 6, 3, c); break;
+    case 'w':   // wi-fi
+      canvas.drawArc(cx, cy + 5, 11, 10, 225, 315, c); canvas.drawArc(cx, cy + 5, 7, 6, 225, 315, c);
+      canvas.fillCircle(cx, cy + 4, 1, c);
+      break;
+    case 'e':   // gravando
+      canvas.drawCircle(cx, cy, 6, c); canvas.fillCircle(cx, cy, 3, c); break;
+    case 'f':   // bandeira
+      canvas.drawFastVLine(cx - 5, cy - 6, 13, c); canvas.fillTriangle(cx - 4, cy - 6, cx + 6, cy - 3, cx - 4, cy, c); break;
+    case 'p':   // lupa
+      canvas.drawCircle(cx - 2, cy - 2, 4, c); canvas.drawLine(cx + 1, cy + 1, cx + 6, cy + 6, c);
+      canvas.drawLine(cx + 2, cy + 1, cx + 6, cy + 5, c);
+      break;
+    case 'x':   // reiniciar
+      canvas.drawArc(cx, cy, 6, 5, 40, 320, c); canvas.fillTriangle(cx + 3, cy - 7, cx + 7, cy - 3, cx + 2, cy - 2, c); break;
+  }
+}
+
+static void drawMenu() {
+  drawHeader(g_menu == MENU_MAIN ? "ZIGBEE FIELD" : "SISTEMA");
+  std::vector<MenuRow> rows;
+  menuRows(rows);
+  int &sel = g_menuSel[g_menu], &top = g_menuTop[g_menu];
+  sel = std::max(0, std::min(sel, (int)rows.size() - 1));
+  if (sel < top) top = sel;
+  if (sel >= top + MENU_ROWS) top = sel - MENU_ROWS + 1;
+  for (int k = 0; k < MENU_ROWS && top + k < (int)rows.size(); k++) {
+    int i = top + k;
+    const MenuRow &r = rows[i];
+    int y = MENU_Y + k * MENU_H;
+    bool on = i == sel;
+    if (on) {
+      canvas.fillRoundRect(2, y, 236, MENU_H - 2, 4, UI_SEL);
+      canvas.fillRoundRect(2, y + 3, 3, MENU_H - 8, 1, UI_ACCENT);
+    }
+    drawIcon(r.icon, 17, y + (MENU_H - 2) / 2, on ? UI_ACCENT : (uint16_t)TFT_DARKGREY);
+    canvas.setFont(&fonts::FreeSans9pt7b);
+    canvas.setTextDatum(middle_left);
+    canvas.setTextColor(on ? TFT_WHITE : TFT_LIGHTGREY);
+    canvas.drawString(r.title, 30, y + (MENU_H - 2) / 2);
+    canvas.setFont(&fonts::Font0);
+    canvas.setTextDatum(middle_right);
+    canvas.setTextColor(r.subColor);
+    canvas.drawString(r.sub, 232, y + (MENU_H - 2) / 2);
+    canvas.setTextDatum(top_left);
+  }
+  // barra de rolagem
+  if ((int)rows.size() > MENU_ROWS) {
+    int h = MENU_ROWS * MENU_H;
+    int bh = h * MENU_ROWS / rows.size();
+    int by = MENU_Y + (h - bh) * top / ((int)rows.size() - MENU_ROWS);
+    canvas.fillRect(238, by, 2, bh, TFT_DARKGREY);
+  }
+  if (g_menu == MENU_SYS && g_phaseConfirm && millis() - g_phaseConfirmT < 3000)
+    drawFooter(g_baseline ? "ENTER de novo: mudar para DEPOIS" : "ENTER de novo: voltar p/ BASELINE");
+  else
+    drawFooter(g_menu == MENU_MAIN ? "; . escolhe  ENTER abre  1-5 atalho" : "; . escolhe  ENTER abre  ` volta");
+}
+
+static void menuOpen(int i) {
+  beep(1800, 15);
+  if (g_menu == MENU_MAIN) {
+    switch (i) {
+      case 0: loadPontos(); g_scr = SCR_PONTOS; break;
+      case 1: g_scr = SCR_LIVE; break;
+      case 2: g_scr = SCR_ROUTER; if (g_isRouter) linkSend("NBR"); break;
+      case 3: g_scr = SCR_SURVEY; break;
+      case 4: g_menu = MENU_SYS; break;
+    }
+    return;
+  }
+  switch (i) {
+    case 0: g_scr = SCR_SIST; break;
+    case 1: g_scr = SCR_LINK; break;
+    case 2: toggleMon(); break;
+    case 3: toggleRaw(); break;
+    case 4:
+      if (g_phaseConfirm && millis() - g_phaseConfirmT < 3000) {
+        g_baseline = !g_baseline;
+        savePhase();
+        g_phaseConfirm = 0;
+        setStatus(g_baseline ? "fase: BASELINE" : "fase: DEPOIS");
+        beep(2200, 60);
+      } else {
+        g_phaseConfirm = 1;
+        g_phaseConfirmT = millis();
+      }
+      break;
+    case 5:
+      if (g_transport == T_NONE || g_isRouter) setStatus("precisa da sonda conectada");
+      else runScan();
+      break;
+    case 6:
+      canvas.fillSprite(TFT_BLACK);
+      canvas.pushSprite(0, 0);
+      ESP.restart();
+      break;
+  }
+}
+
+static void menuKeys(Keyboard_Class::KeysState &ks) {
+  std::vector<MenuRow> rows;
+  menuRows(rows);
+  int n = rows.size();
+  int &sel = g_menuSel[g_menu];
+  for (char c : ks.word) {
+    if (c == ';') sel = (sel + n - 1) % n;
+    else if (c == '.') sel = (sel + 1) % n;
+    else if (c == '/') { menuOpen(sel); return; }
+    else if (c >= '1' && c <= '9' && c - '1' < n) { sel = c - '1'; menuOpen(sel); return; }
+  }
+  if (ks.enter) menuOpen(sel);
+}
+
+// volta um nivel (tela -> menu que a abriu, submenu -> menu principal)
+static void goBack() {
+  switch (g_scr) {
+    case SCR_MENU:
+      if (g_menu == MENU_SYS) g_menu = MENU_MAIN;
+      return;
+    case SCR_WALK:
+      if (g_ws == W_CAPTURE) { g_walking = false; setStatus("cancelado"); }
+      else if (g_ws == W_RESULT) { walkSaveNote(); g_note = ""; }
+      g_ws = W_INPUT;
+      g_loc = "";
+      g_sel = 0;
+      loadPontos();
+      g_scr = SCR_PONTOS;
+      return;
+    case SCR_LINK:
+      if (g_ab.active) { abStop(false); return; }
+      break;
+    case SCR_SIST:
+      if (g_si != SI_MENU) { g_si = SI_MENU; return; }
+      break;
+    default:
+      break;
+  }
+  g_scr = SCR_MENU;
+  beep(1200, 15);
+}
+
 // ---------------------------------------------------------------- input
 static void toggleRaw() {
   if (!g_sdOk) { setStatus("sem SD"); return; }
@@ -2324,13 +2574,13 @@ static void toggleRaw() {
 static void handleKeys() {
   if (!M5Cardputer.Keyboard.isChange() || !M5Cardputer.Keyboard.isPressed()) return;
   Keyboard_Class::KeysState ks = M5Cardputer.Keyboard.keysState();
-  if (ks.tab) {
-    if (g_ws == W_CAPTURE || g_ab.active || (g_scr == SCR_SIST && g_si != SI_MENU)) return;
-    g_scr = (Screen)((g_scr + 1) % SCR_N);
-    if (g_scr == SCR_PONTOS) loadPontos();
-    beep(1500, 20);
-    return;
-  }
+  // voltar: ` (ESC) e TAB sempre; DEL onde nao ha texto sendo digitado; , no menu
+  bool esc = ks.tab;
+  for (char c : ks.word) if (c == '`') esc = true;
+  bool typing = (g_scr == SCR_WALK && g_ws != W_CAPTURE) || (g_scr == SCR_SIST && g_si != SI_MENU);
+  if (g_scr == SCR_MENU) for (char c : ks.word) if (c == ',') esc = true;
+  if (esc || (ks.del && !typing)) { goBack(); return; }
+  if (g_scr == SCR_MENU) { menuKeys(ks); return; }
   if (g_scr == SCR_WALK) {
     if (g_ws == W_INPUT) {
       // ; e . (setas do Cardputer) escolhem na lista; o resto digita/filtra
@@ -2350,8 +2600,6 @@ static void handleKeys() {
           if (pick.length()) walkStart(pick);
         }
       }
-    } else if (g_ws == W_CAPTURE) {
-      if (ks.del) { g_walking = false; g_ws = W_INPUT; setStatus("cancelado"); }
     } else if (g_ws == W_RESULT) {
       for (char c : ks.word) {
         if (c == '/' || c == ',') g_resPage ^= 1;
@@ -2361,9 +2609,14 @@ static void handleKeys() {
       if (ks.enter) {
         walkSaveNote();
         if (g_note.length()) setStatus("nota salva");
+        String done = g_loc;
         g_loc = "";
         g_sel = 0;
         g_ws = W_INPUT;
+        loadPontos();
+        for (int i = 0; i < (int)g_pt.size(); i++)   // ja deixa o proximo ponto escolhido
+          if (g_pt[i].loc.equalsIgnoreCase(done)) { g_ptSel = std::min(i + 1, (int)g_pt.size() - 1); break; }
+        g_scr = SCR_PONTOS;
       }
     }
     return;
@@ -2387,6 +2640,8 @@ static void handleKeys() {
         }
       }
     }
+    for (char c : ks.word)
+      if (c == 'n') { g_scr = SCR_WALK; g_ws = W_INPUT; g_loc = ""; g_sel = 0; return; }   // ponto novo
     if (ks.enter && !g_pt.empty()) {   // mede este ponto agora
       g_scr = SCR_WALK;
       walkStart(g_pt[g_ptSel].loc);
@@ -2398,7 +2653,7 @@ static void handleKeys() {
     return;
   }
   if (g_scr == SCR_LINK) {
-    if (g_ab.active) { if (ks.del) abStop(false); return; }
+    if (g_ab.active) return;
     if (ks.enter) abStart();
     for (char c : ks.word) {
       if (c == 'j') {
@@ -2459,6 +2714,7 @@ void setup() {
     sendWinPreset();
   }
   if (g_noProbe) {
+    g_menu = MENU_SYS;            // voltar da tela de gravacao cai no menu Sistema
     g_scr = SCR_SIST;
   } else if (g_isRouter) {
     g_scr = SCR_ROUTER;           // C6 no app do router: nada de SCAN
@@ -2499,6 +2755,7 @@ void loop() {
     else if (g_scr == SCR_SURVEY) drawSurvey();
     else if (g_scr == SCR_SIST) drawSist();
     else if (g_scr == SCR_ROUTER) drawRouter();
+    else if (g_scr == SCR_MENU) drawMenu();
     else drawLink();
     canvas.pushSprite(0, 0);
   }

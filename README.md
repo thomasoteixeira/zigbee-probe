@@ -1,4 +1,4 @@
-# TH Zigbee Field Analyzer — v0.6
+# TH Zigbee Field Analyzer — v0.7
 
 Diagnóstico da rede Zigbee de Araruama com **Cardputer ADV + Seeed XIAO ESP32-C6**.
 
@@ -64,9 +64,9 @@ O comando `LED 0` apaga o LED.
 
 **Primeira vez (v0.5):** copie a pasta `3-SD-raiz/zigbee/` do zip para a raiz do SD (já inclui `zigbee/c6/` com os binários do C6) e `CARDPUTER-zigbee-field.bin` para `/firmwares`; instale pelo Launcher. O C6 pode ser gravado pelo próprio Cardputer (abaixo) ou, como antes, pelo Chrome do Mac (https://espressif.github.io/esptool-js/, `C6-zigprobe-gravar-pelo-Mac-0x0.bin` em **0x0**).
 
-### Atualização sem computador (tela SIST)
+### Atualização sem computador (Sistema → Atualizar / gravar C6)
 
-Se o C6 ainda não tem firmware (ou está desligado), aperte qualquer tecla na tela "Procurando ZigProbe" para ir direto à SIST.
+Se o C6 ainda não tem firmware (ou está desligado), aperte qualquer tecla na tela "Procurando ZigProbe" para ir direto à tela de atualização.
 
 - `n` escolhe a rede Wi-Fi e pede a senha (fica em `/zigbee/wifi.txt`, só no SD).
 - `u` consulta a última release no GitHub; `d` baixa tudo e confere o SHA-256 de cada arquivo com o `SHA256SUMS.txt` da release (o TLS não valida certificado; quem garante o arquivo é o hash):
@@ -82,10 +82,10 @@ O C6 agora tem dois apps: sonda em `ota_0` (0x20000) e router em `ota_1` (0x1A00
 
 Router Zigbee de verdade para o XIAO C6 (esp-zigbee-sdk 1.6, pilha ZBOSS), feito para virar backbone da malha. TX +20 dBm, antena externa (U.FL) por padrão.
 
-- **C6 que vai ser router:** grave `C6-zigrouter-completo-0x0.bin` em 0x0 pelo Chrome do Mac (já liga no router; a sonda fica no outro slot). Ou, num C6 com a sonda, `a` na SIST troca para o router.
+- **C6 que vai ser router:** grave `C6-zigrouter-completo-0x0.bin` em 0x0 pelo Chrome do Mac (já liga no router; a sonda fica no outro slot). Ou, num C6 com a sonda, `a` em Sistema → Atualizar troca para o router.
 - **Parear:** no Z2M, *Permit join* (de preferência só pelo coordenador ou pelo router mais próximo). O LED pisca 2×/s enquanto procura e dá 1 piscada curta a cada 3 s quando está na rede. Ele aparece como `TH ZigRouter-C6` (o Z2M vai chamar de "não suportado" até a v0.7 trazer o converter; mesmo assim ele roteia e mostra a temperatura do chip).
 - **Sair da rede:** segure o BOOT do C6 por 5 s (ou `RESET ZB` pelo cabo). Ele volta a procurar.
-- **Tela ROUTER** (Cardputer pelo cabo D6/D7/GND): estado, canal, endereço, TX, antena, temperatura, e a tabela de **vizinhos com LQI/RSSI/custo**, routers primeiro (nome vindo do `devices.csv`). Verde ≥ 150, amarelo ≥ 90, vermelho abaixo. `e` troca a antena (fica gravado no C6), `n` pede os vizinhos agora, **ENTER grava um retrato** em `router_nbr.csv` com o ponto selecionado na tela PONTOS.
+- **Tela ROUTER** (Cardputer pelo cabo D6/D7/GND): estado, canal, endereço, TX, antena, temperatura, e a tabela de **vizinhos com LQI/RSSI/custo**, routers primeiro (nome vindo do `devices.csv`). Verde ≥ 150, amarelo ≥ 90, vermelho abaixo. `e` troca a antena (fica gravado no C6), `n` pede os vizinhos agora, **ENTER grava um retrato** em `router_nbr.csv` com o ponto escolhido em Medir ponto.
 - Para escolher onde instalar: ligue o router no ponto candidato, espere 1–2 min e grave o retrato. Bom ponto = vários routers com LQI alto, de preferência o coordenador ou outro C6 entre eles.
 - Trocar de app (`APP PROBE`) não tira o router da rede: a rede fica na partição `zb_storage`, que a sonda não toca.
 
@@ -95,18 +95,17 @@ No boot, o Cardputer acha o canal sozinho: manda beacon request de 11 a 26 e fic
 
 ## Uso
 
-- **LIVE**: quem está sendo ouvido, ordenado por RSSI. `R` = router, `E` = end device, `C` = coordenador. `ar` = % do tempo em que o canal Zigbee está ocupado. Topo direito: tráfego Wi-Fi no canal que sobrepõe o Zigbee.
-- **WALK**: escolha o ponto na lista (`;` e `.` sobem e descem; digitar filtra; um nome novo aparece como `+ nome`) → ENTER → fique parado 30 s. Mede:
-  - **nota de cobertura** (routers ouvidos, abaixo);
-  - **interferência** 0–100: o pior entre a energia no canal Zigbee (o C6 mede 4× durante o ponto) e o Wi-Fi sobreposto. Abaixo de 25 é baixa, 25–49 média, 50 ou mais ALTA;
-  - **quem gera o tráfego**: quadros por origem (o dispositivo que criou a mensagem, mesmo que um router repita) e % do total. Os mmWave aparecem em laranja. `/` troca de página.
-  - Depois do resultado dá para **digitar uma nota** (ex.: "porta aberta", "chuva"). ENTER salva e vai para o próximo ponto.
-- **PONTOS**: cada ponto com a nota **antes** (baseline) e **depois**, e a diferença. Embaixo, interferência e % dos mmWave antes → depois. `b` duas vezes troca a fase (BASELINE ↔ DEPOIS; fica gravada no SD). ENTER mede o ponto selecionado.
-- **SURVEY**: energia nos canais Zigbee 11–26 (C6) + APs Wi-Fi por canal (S3, varredura passiva).
-- **ROUTER**: ZigRouter pelo cabo (acima).
-- **SIST**: atualização pelo GitHub e gravação do C6 (acima).
-- **LINK**: estado do link (canal, pacotes perdidos, comandos confirmados, linhas com checksum errado) e teste A/B.
-- `b` beacon manual, `l` log bruto, `r` zera a lista, `w` monitor Wi-Fi, `TAB` troca de tela.
+Menu em lista (v0.7): `;` e `.` escolhem, **ENTER** (ou `/`) abre, números `1`–`5` abrem direto. **`` ` `` (ESC)**, **DEL** ou **TAB** voltam um nível. No topo, sempre: canal, link com o C6 (bolinha verde/vermelha, `cabo` ou `EN13`), SD e bateria.
+
+1. **Medir ponto** — lista dos pontos com a nota **antes** (baseline) e **depois** e a diferença; embaixo, interferência e % dos mmWave antes → depois. ENTER mede o ponto escolhido (30 s parado); `n` mede um ponto novo (digite o nome; a lista filtra). Cada medição dá:
+   - **nota de cobertura** (routers ouvidos, abaixo);
+   - **interferência** 0–100: o pior entre a energia no canal Zigbee (o C6 mede 4× durante o ponto) e o Wi-Fi sobreposto. Abaixo de 25 é baixa, 25–49 média, 50 ou mais ALTA;
+   - **quem gera o tráfego**: quadros por origem e % do total; mmWave em laranja. `/` troca de página.
+   - Depois do resultado dá para **digitar uma nota** (ex.: "porta aberta"). ENTER salva e volta à lista com o **próximo ponto** já escolhido.
+2. **Ao vivo** — quem está sendo ouvido, por RSSI. `R` router, `E` end device, `C` coordenador; `ar` = % do tempo com o canal ocupado; à direita, Wi-Fi sobreposto. `b` beacon, `l` log bruto, `r` zera, `w` monitor Wi-Fi.
+3. **Router** — ZigRouter pelo cabo (acima).
+4. **Interferência** — energia nos canais Zigbee 11–26 (C6) + APs Wi-Fi por canal.
+5. **Sistema** — Atualizar / gravar C6 (tela de atualização acima) · Link e teste A/B · Monitor Wi-Fi · Log bruto · **Fase** (BASELINE ↔ DEPOIS, ENTER duas vezes) · Procurar rede · Reiniciar.
 
 ### Roteiro sugerido
 
