@@ -20,8 +20,9 @@
 #include <WiFi.h>
 #include <vector>
 #include <algorithm>
+#include "bootdiag.h"
 
-#define APP_VER "0.1.0"
+#define APP_VER "0.1.5"
 
 // ---------------------------------------------------------------- config
 static uint8_t  g_channel = 25;
@@ -33,7 +34,8 @@ static const uint32_t WALK_MS = 30000;
 static const int SD_SCK = 40, SD_MISO = 39, SD_MOSI = 14, SD_CS = 12;
 
 HardwareSerial Link(1);
-M5Canvas canvas(&M5Cardputer.Display);
+M5Canvas canvas(&M5.Display);
+static bool g_skipSd = false, g_skipWifi = false;
 
 static bool g_sdOk = false;
 static int  g_linkRx = -1, g_linkTx = -1;
@@ -312,6 +314,10 @@ static void findProbe() {
       canvas.setTextColor(TFT_DARKGREY);
       canvas.printf(" C6 D6(TX) -> RX do Cardputer\n C6 D7(RX) <- TX do Cardputer\n GND comum, 3V3 ou 5V\n");
       canvas.printf("\n SD: %s  devices: %d", g_sdOk ? "ok" : "SEM SD", (int)g_reg.size());
+      if (bd_wasCrash()) {
+        canvas.setTextColor(TFT_RED);
+        canvas.printf("\n boot anterior: %s no estagio %lu", bd_reasonName(bd_reason), (unsigned long)bd_prevStage);
+      }
       canvas.pushSprite(0, 0);
       if (tryLink(p[0], p[1])) {
         g_linkOk = true;
@@ -829,16 +835,25 @@ static void handleKeys() {
 
 // ---------------------------------------------------------- setup/loop
 void setup() {
+  bd_init();
+  g_skipSd = bd_crashes >= 2 && (bd_prevStage == 3 || bd_prevStage == 4);
+  g_skipWifi = bd_crashes >= 2 && bd_prevStage == 6;
+  bd_mark(1, "M5Cardputer.begin");
   auto cfg = M5.config();
   M5Cardputer.begin(cfg, true);
+  bd_mark(2, "canvas");
   M5Cardputer.Display.setRotation(1);
   M5Cardputer.Speaker.setVolume(90);
   canvas.setColorDepth(16);
   canvas.createSprite(240, 135);
   canvas.setTextSize(1);
 
-  SPI.begin(SD_SCK, SD_MISO, SD_MOSI, SD_CS);
-  g_sdOk = SD.begin(SD_CS, SPI, 25000000);
+  bd_mark(3, "SD");
+  if (!g_skipSd) {
+    SPI.begin(SD_SCK, SD_MISO, SD_MOSI, SD_CS);
+    g_sdOk = SD.begin(SD_CS, SPI, 25000000);
+  }
+  bd_mark(4, "config/registro no SD");
   if (g_sdOk) {
     SD.mkdir("/zigbee");
     loadConfig();
@@ -846,8 +861,11 @@ void setup() {
     loadSession();
   }
   for (int c = 0; c < 27; c++) g_ed[c] = g_edAvg[c] = -128;
+  bd_mark(5, "procurando C6");
   findProbe();
-  wifiMonStart();
+  bd_mark(6, "monitor Wi-Fi");
+  if (!g_skipWifi) wifiMonStart();
+  bd_mark(100, "setup ok");
 }
 
 void loop() {

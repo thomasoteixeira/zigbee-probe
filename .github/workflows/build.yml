@@ -57,12 +57,15 @@ jobs:
           cp cardputer/.pio/build/cardputer_adv/firmware.bin dist/CARDPUTER-zigbee-field.bin
           # imagem completa: so para gravar pelo esptool no endereco 0x0 (apaga o Launcher)
           cp cardputer/.pio/build/cardputer_adv/firmware.factory.bin dist/CARDPUTER-zigbee-field-completo-esptool-0x0.bin
+          cp cardputer/.pio/build/t1_hello/firmware.bin dist/CARDPUTER-TESTE1-hello.bin
+          cp cardputer/.pio/build/t2_periph/firmware.bin dist/CARDPUTER-TESTE2-perifericos.bin
           python -m esptool image-info dist/CARDPUTER-zigbee-field.bin | grep -iE "valid|Chip ID"
           mv dist/zigprobe-c6-merged.bin dist/C6-zigprobe-gravar-pelo-Mac-0x0.bin
           P="pkg/zigbee-field-v$V"
           mkdir -p "$P/1-Cardputer-copiar-para-SD-firmwares" "$P/2-C6-gravar-pelo-Mac" "$P/3-SD-raiz"
           cp dist/CARDPUTER-zigbee-field.bin "$P/1-Cardputer-copiar-para-SD-firmwares/"
           cp dist/CARDPUTER-zigbee-field-completo-esptool-0x0.bin "$P/"
+          cp dist/CARDPUTER-TESTE*.bin "$P/1-Cardputer-copiar-para-SD-firmwares/"
           cp dist/C6-zigprobe-gravar-pelo-Mac-0x0.bin "$P/2-C6-gravar-pelo-Mac/"
           cp -r sd/zigbee "$P/3-SD-raiz/"
           cp README.md "$P/"
