@@ -68,14 +68,14 @@ O firmware existe para **resolver a rede Zigbee de Araruama**: descobrir onde (e
 
 ## Roadmap focado (aprovado em 13/12/2026, substitui o anterior)
 - **v0.3 — ESP-NOW confiável** (feita, falta testar em hardware).
-- **v0.4 — Linha de base física de Araruama**
+- **v0.4 — Atualização sem computador** (pedido do Thomas: vem primeiro para facilitar os testes): Cardputer baixa a última release do GitHub pelo Wi-Fi (repo será público); C6 gravado pelo Cardputer (ROM bootloader em D6/D7, inclusive a 1ª vez segurando BOOT; arquivo do SD) e C6 com dois apps (sonda + router) trocados por comando.
+- **v0.5 — Linha de base física de Araruama**
   - Pontos fixos com nome (`/zigbee/points.txt`: cômodos + locais dos sensores problemáticos), notas digitadas, sessão marcada como baseline, tela antes × depois por ponto.
-  - **Airtime por dispositivo** em cada ponto (quadros/s e % do tráfego por origem; marcar os mmWave) — mede o congestionamento no ar, não só no coordenador.
+  - **Airtime por dispositivo** em cada ponto (quadros/s e % do tráfego por origem; marcar os mmWave).
   - Um número de interferência por ponto (ED do canal + Wi-Fi sobreposto); auto-detecção do canal/PAN.
   - Checksum no fim das linhas da UART (em vez de protocolo binário completo).
-- **v0.5 — Atualização sem computador**: Cardputer pelo GitHub (repo será público); C6 gravado pelo Cardputer (ROM bootloader em D6/D7, inclusive a 1ª vez segurando BOOT) e C6 com dois apps (sonda + router) trocados por comando.
-- **v0.6 — Router de teste**: ZigRouter num **segundo C6** (o primeiro segue como sonda independente); vizinhos/LQI (Mgmt_Lqi), custo de rota, filhos, ping (sucesso/latência); nota de candidato 40% ligação à malha / 30% ganho de cobertura / 20% interferência / 10% redundância.
-- **v0.7 — Instalação e acompanhamento**: routers definitivos instrumentados reportando pelo Zigbee (atributos próprios + converter externo no Z2M) → painel no HA e comparação contínua com a baseline.
+- **v0.6 — ZigRouter básico**: um bom router C6 (TX máximo, antena externa) com telemetria mínima, para o experimento "pôr C6 e medir a dependência de Tuya". O primeiro C6 segue como sonda independente.
+- **v0.7 — ZigRouter instrumentado e instalação**: vizinhos/LQI (Mgmt_Lqi), custo de rota, filhos, ping (sucesso/latência), nota de candidato 40/30/20/10; telemetria pelo próprio Zigbee (atributos próprios + converter externo no Z2M) → painel no HA e comparação contínua com a baseline.
 - **Fora do caminho principal** (só se fizer falta): descoberta genérica de outras redes, sniffer com hex/PCAP, protocolo binário completo, modo CANAIS completo, WebUI no iPad, Dial.
 - Baseline lógica de topologia: rodar o networkmap do Z2M (com rotas) fora do horário de uso e guardar o resultado para medir a "dependência de Tuya" antes e depois de cada C6.
 
