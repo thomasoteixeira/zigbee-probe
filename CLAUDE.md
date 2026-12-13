@@ -66,6 +66,13 @@ O firmware existe para **resolver a rede Zigbee de Araruama**: descobrir onde (e
 - LQI baixo no último salto (≤ 84): Mezanino Banheiro Superior Tomada 68, Suíte Lagoa Banheiro Tomada/Porta e Cama Direita 72–76, Suíte Master Varanda/Presença Banheiro 76, Suíte Master Cama Esquerda 84.
 - Logs do Z2M giram a cada ~30 min (10 MB) por causa do volume; histórico curto.
 - Histórico (Thomas): a rede já era muito ruim **antes** dos mmWave; melhorou quando eles entraram (mais routers), mas não resolveu.
+- **Networkmap 13/12 13h41** (`/share/zigbee-baseline/networkmap-2026-12-13.json` no HA; analisar com `tools/z2m_networkmap_analise.js` dentro do container do Z2M):
+  - Rede "plana e fraca": todo router chega ao coordenador em 1–2 saltos, mas praticamente **todo link tem custo máximo (7)**; não existe nenhum link forte.
+  - **Assimetria no coordenador**: ele ouve os vizinhos bem (LQI 100–234), os vizinhos o ouvem mal (15–121). `transmit_power` **não está configurado** no Z2M (ember, EmberZNet 8.0.2, Sonoff Dongle Plus V2/EFR32MG21) — a doc do Z2M cita 5 dBm como padrão; o chip vai a 20 dBm. Ressalva: LQI de fabricantes diferentes não é comparável 1:1.
+  - Saltos intermediários: 13 por mmWave, 10 por interruptores. Mais carregados: Cozinha Presença (7 routers dependem dele), Mezanino Int Corredor Superior (6), Suíte Superior Presença (3).
+  - End devices: pais = 8 interruptores, 2 mmWave, 1 coordenador, 11 não encontrados (os mudos + filhos de routers que não responderam).
+  - 47 de ~50 routers Tuya **não respondem a pedido de tabela de rotas** (Mgmt_Rtg); só a tabela de vizinhos (Mgmt_Lqi) funciona. Os C6 devem responder às duas.
+- Experimentos baratos antes dos C6: `advanced.transmit_power: 20` no Z2M (reversível) e verificar se o dongle está com extensão USB e fora do rack metálico; repetir o networkmap e comparar.
 - Leitura: dois problemas somados — **backbone fraco** (routers Tuya ruins, interruptores e mmWave) e **carga alta** dos mmWave (~0,6 msg/s cada, sem opção de reduzir no Z2M 2.14.4: o converter `ZY-M100-S_2` não expõe intervalo de relatório).
 
 ## Objetivo dos routers C6 (decisão do Thomas, 13/12/2026)
