@@ -38,6 +38,10 @@
  *   WCH <1-13>        canal Wi-Fi do ESP-NOW
  *   ENOW WIN <i> <j>  Wi-Fi acorda j ms a cada i ms (0 0 = sempre acordado)
  *   LED 0|1           apaga/liga o LED
+ *   DL                reinicia no bootloader da ROM (o Cardputer grava o C6
+ *                     pelo cabo, protocolo do esptool, 115200 em D6/D7)
+ *   APP               diz qual app esta rodando e se o slot do router tem app
+ *   APP ROUTER|PROBE  troca o app de boot (ota_1 router / ota_0 sonda) e reinicia
  *   KA                keepalive silencioso (o Cardputer manda a cada 3 s)
  *   PING
  * Comandos podem vir com "*XX" no fim (mesmo checksum); se vier errado, ERR,ck.
@@ -62,6 +66,7 @@
  *   2 piscadas a cada 2 s         ESP-NOW com o Cardputer
  *   1 piscada a cada 2 s          sozinho, esperando o Cardputer
  */
+#ifndef ZIGROUTER_STUB   /* o build do router de teste usa router_stub.c */
 #include <stdio.h>
 #include <stdarg.h>
 #include <stdlib.h>
@@ -83,8 +88,12 @@
 #include "esp_netif.h"
 #include "esp_coexist.h"
 #include "driver/usb_serial_jtag.h"
+#include "esp_ota_ops.h"
+#include "esp_partition.h"
+#include "soc/soc.h"
+#include "soc/lp_aon_reg.h"
 
-#define FW_VER      "0.4.0"
+#define FW_VER      "0.5.0"
 #define LINK_UART   UART_NUM_1
 #define LINK_TX     16      /* XIAO D6 */
 #define LINK_RX     17      /* XIAO D7 */
@@ -706,6 +715,45 @@ static void led_task(void *arg)
     }
 }
 
+/* ------------------------------------------------ gravacao e troca de app */
+/* ROM do C6: com LP_AON_FORCE_DOWNLOAD_BOOT ligado, o reset de CPU cai no
+   bootloader da ROM (UART0 = GPIO16/17, os mesmos pinos do cabo). */
+static void enter_download(void)
+{
+    outf("OK,DL");
+    vTaskDelay(pdMS_TO_TICKS(150));
+    uart_wait_tx_done(LINK_UART, pdMS_TO_TICKS(100));
+    enow_down();
+    REG_SET_BIT(LP_AON_SYS_CFG_REG, LP_AON_FORCE_DOWNLOAD_BOOT);
+    esp_restart();
+}
+
+static bool slot_has_app(esp_partition_subtype_t sub)
+{
+    const esp_partition_t *p = esp_partition_find_first(ESP_PARTITION_TYPE_APP, sub, NULL);
+    esp_app_desc_t d;
+    return p && esp_ota_get_partition_description(p, &d) == ESP_OK;
+}
+
+static void app_info(void)
+{
+    const esp_partition_t *r = esp_ota_get_running_partition();
+    outf("OK,APP sonda %s, slot router: %s", r ? r->label : "?",
+         slot_has_app(ESP_PARTITION_SUBTYPE_APP_OTA_1) ? "tem app" : "vazio");
+}
+
+static void app_switch(bool router)
+{
+    const esp_partition_t *p = esp_partition_find_first(ESP_PARTITION_TYPE_APP,
+        router ? ESP_PARTITION_SUBTYPE_APP_OTA_1 : ESP_PARTITION_SUBTYPE_APP_OTA_0, NULL);
+    if (!p) { outf("ERR,APP sem particao (grave o C6 completo de novo)"); return; }
+    esp_err_t e = esp_ota_set_boot_partition(p);
+    if (e != ESP_OK) { outf("ERR,APP %s %s", p->label, esp_err_to_name(e)); return; }
+    outf("OK,APP %s, reiniciando", router ? "router" : "sonda");
+    vTaskDelay(pdMS_TO_TICKS(200));
+    esp_restart();
+}
+
 /* ----------------------------------------------------------- comandos */
 static void handle_cmd(char *line)
 {
@@ -759,6 +807,14 @@ static void handle_cmd(char *line)
         enow_set_channel(ch);
     } else if (!strncmp(line, "LED ", 4)) {
         s_led_en = line[4] == '1'; outf("OK,LED %d", s_led_en);
+    } else if (!strcmp(line, "DL")) {
+        enter_download();
+    } else if (!strcmp(line, "APP")) {
+        app_info();
+    } else if (!strcmp(line, "APP ROUTER")) {
+        app_switch(true);
+    } else if (!strcmp(line, "APP PROBE") || !strcmp(line, "APP SONDA")) {
+        app_switch(false);
     } else if (!strcmp(line, "KA")) {
         /* keepalive: so atualiza o "ultimo sinal" */
     } else if (!strcmp(line, "PING")) {
@@ -872,3 +928,4 @@ void app_main(void)
     xTaskCreate(cmd_task, "cmd", 4096, NULL, 9, NULL);
     xTaskCreate(enow_task, "enow", 3072, NULL, 8, NULL);
 }
+#endif /* ZIGROUTER_STUB */

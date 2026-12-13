@@ -12,7 +12,7 @@ Ferramenta de campo para diagnosticar a rede Zigbee da casa de Araruama e decidi
 - Cada push em `main` que toque `c6-probe/**`, `cardputer/**`, `sd/**` ou `VERSION` gera a release `zigbee-field-v$(cat VERSION)`. **Sempre suba `VERSION`** a cada entrega, senão a release antiga é sobrescrita (`--clobber`).
 - Commits com `-c user.name="Thomas Olivato" -c user.email="thomasoteixeira@users.noreply.github.com"`.
 - Falha de CI: logs vão para o branch `ci-logs` (`LAST_FAILURE.txt`). Binários de cada build vão para o branch `builds`.
-- Antes de entregar, baixe os assets da release e confira com `python3 tools/idfverify.py <bin> [offset]` (checksum + SHA-256 do app, igual ao `esp_image_verify` do IDF). Para o C6 mesclado, o app começa em 0x10000.
+- Antes de entregar, baixe os assets da release e confira com `python3 tools/idfverify.py <bin> [offset]` (checksum + SHA-256 do app, igual ao `esp_image_verify` do IDF). Para o C6 mesclado, o app começa em **0x20000** (desde a v0.5; antes 0x10000). O `C6-zigrouter-teste-0x1A0000.bin` é app puro (offset 0).
 - Nunca imprimir nem gravar a **network key** do Zigbee (está no `configuration.yaml` do Z2M no HA; nunca vai para o repo).
 - Nada foi testado em hardware até o Thomas dizer que testou. Não afirme que funciona sem esse retorno.
 
@@ -24,7 +24,7 @@ Ferramenta de campo para diagnosticar a rede Zigbee da casa de Araruama e decidi
 ## Rede de Araruama (referência)
 Zigbee2MQTT (adaptador ember, Sonoff Dongle Plus V2), **canal 25**, PAN **0x238b**, ext PAN 7f1a5e0c13ff54ff. ~73 dispositivos, ~50 routers (38 interruptores Tuya/Nova Digital + 12 sensores mmWave `_TZE204_qasjif9e`, roteadores fracos). Wi-Fi UniFi. `sd/zigbee/devices.csv` foi gerado do `database.db` do Z2M. Hipótese: o problema é mais qualidade dos routers do que cobertura.
 
-## Arquitetura atual (v0.4.0)
+## Arquitetura atual (v0.5.0)
 - `c6-probe/` — ESP-IDF via PlatformIO `espressif32@6.9.0` (IDF 5.3.1), env `xiao_c6`. API `esp_ieee802154` em modo promíscuo; decodifica MAC/NWK (sem decriptar); beacon request (FCF 0x0803, cmd 0x07); survey ED 11–26.
   - Protocolo por linhas, 460800 8N1, toda linha com `*XX` (XOR, estilo NMEA; o Cardputer descarta e conta as erradas; comandos também levam `*XX`, opcional no C6): `H,ver,ch,frames,drops,acks_1s,frames_1s,wch,air_us` · `D,ch,rssi,lqi,pan,macsrc,macdst,nwksrc,nwkdst,radius,nft,ieee,len` · `C,…,cmd,len` · `B,ch,rssi,lqi,pan,src,rcap,depth,edcap,extpan,len` (D/C/B só no cabo) · `R,ch,src,pan,n,rssi_med,rssi_max,lqi,flags,ieee,bytes` (resumo 1×/s por transmissor MAC, só ESP-NOW; flags 1 beacon, 2 dados, 4 cmd MAC) · `O,ch,nwksrc,pan,n` (dados por origem NWK, 1×/s, só ESP-NOW) · `E,ch,avg,max` · `I,ch,n,avg,p50,p90,max,busy%` (ED no canal atual, busy = amostras ≥ −82 dBm) · `P,ch,pan,extpan,n,rssi_max` (SCAN) · `S,begin|end|scan_begin|scan_end` · `N,estado,tx,txerr,rx,wch,int,win` · `OK,…`/`ERR,…`.
   - air_us = Σ (len+6)·32 µs de todos os quadros ouvidos no segundo (inclui ACKs).
@@ -32,15 +32,17 @@ Zigbee2MQTT (adaptador ember, Sonoff Dongle Plus V2), **canal 25**, PAN **0x238b
   - ESP-NOW `ZF2`: `L`+seq16+linhas · `C`+seq8+cmd · `A`+seq8 (ACK; o Cardputer reenvia a cada 70 ms por até 4 s e o C6 só reconfirma os repetidos). Encontro no canal Wi-Fi 1 → Cardputer manda `WCH` para o canal monitorado (13 para Zigbee 25). O C6 volta ao 1 depois de 12 s sem comando/KA; o Cardputer manda `KA` a cada 3 s e caça alternando 1↔13. **Precisa** de `esp_wifi_set_ps(WIFI_PS_MIN_MODEM)` + `esp_coex_wifi_i154_enable()` (bug da v0.2.0). Janela do Wi-Fi: `esp_now_set_wake_window` + `esp_wifi_connectionless_module_set_wake_interval` (padrão 150 ms a cada 2000 ms; `ENOW WIN 0 0` = sempre acordado, como na v0.2). O primeiro comando pela UART desliga o ESP-NOW; depois só `ENOW ON/OFF`.
   - LED GPIO15 (ativo em LOW, a confirmar): 3 piscadas = boot; 10 Hz = survey; 5 piscadas = erro ESP-NOW; 1 s/1 s = sem quadro Zigbee há 5 s; fixo cintilando = cabo; 2 piscadas/2 s = ESP-NOW; 1 piscada/2 s = sozinho.
   - Saída espelhada no USB-Serial-JTAG quando há computador conectado.
+  - v0.5: tabela própria (`partitions.csv`): nvs 0x9000, otadata 0xf000, phy 0x11000, **ota_0 sonda 0x20000** (1,5 MB), **ota_1 router 0x1A0000** (1,5 MB), zb_storage 0x320000, zb_fct 0x324000. A imagem mesclada deixa o otadata em 0xFF → boota a sonda. Comandos `DL` (LP_AON_SYS_CFG_REG 0x600B1034 bit30 FORCE_DOWNLOAD_BOOT + esp_restart → ROM na UART0 = D6/D7), `APP` (`OK,APP sonda <ver>, slot router: tem app|vazio`), `APP ROUTER`, `APP PROBE`. Env `xiao_c6_router_teste` (`-DZIGROUTER_STUB`, `src/router_stub.c`): só imprime `OK,ZIGROUTER teste…` 1×/s e aceita `APP PROBE`/`DL`/`PING`.
 - `cardputer/` — Arduino via pioarduino `55.03.313` (Arduino 3.3 / IDF 5.5), M5Cardputer 1.1.1 + M5Unified. Envs: `cardputer_adv` (app), `t1_hello`, `t2_periph` (testes).
-  - Telas LIVE / WALK / PONTOS / SURVEY / LINK (TAB). Monitor Wi-Fi promíscuo no canal que cobre o Zigbee (`fz=2405+5*(zch-11)` → ch13 para Zigbee 25); no modo ESP-NOW roda quando o link está no canal 13, filtrando o MAC do C6. Se o link cair duas vezes logo depois de ligar o monitor, ele se desliga (conflito); tecla `w` liga/desliga.
+  - Telas LIVE / WALK / PONTOS / SURVEY / LINK / SIST (TAB). Monitor Wi-Fi promíscuo no canal que cobre o Zigbee (`fz=2405+5*(zch-11)` → ch13 para Zigbee 25); no modo ESP-NOW roda quando o link está no canal 13, filtrando o MAC do C6. Se o link cair duas vezes logo depois de ligar o monitor, ele se desliga (conflito); tecla `w` liga/desliga.
   - LINK: teste A/B no cabo (A,B,A,B × 12 s; mede os últimos 9 s): perda de captura (frames_1s do H no cabo, ENOW ON × OFF) + perda ESP-NOW (seq). `j` troca a janela (2000/150, 1000/100, sempre). Grava `ab_test.csv`.
   - Score do WALK: 60 pts pelo melhor router (−95→0, −50→60) + 10 por router ≥ −80 dBm (máx 4). ≥75 ÓTIMO, 50–74 OK, 30–49 FRACO, <30 RUIM.
   - WALK v0.4: ponto escolhido do `points.txt` (`;`/`.` = setas; digitar filtra; `+ nome` = novo). Em 30 s: 4 BEACON (1/8/15/22 s) + 4 `ED 40` (4/11/18/25 s). Airtime: tx por MAC src (D/C/B len ou R bytes) e origem por NWK src (D com nft 0 ou O); mmWave = label com "mmW" no `devices.csv`. Interferência = max(ED: mediana −95→0 … −70→100; Wi-Fi: (max RSSI −85→0 … −50→100) × min(pps,100)/100); <25 baixa, 25–49 média, ≥50 ALTA. Resultado: página 1 nota/interf/mmW%/antes×depois, página 2 quem gera tráfego (`/`); nota digitada → `notes.csv`.
   - Fase baseline/depois em `phase.txt` (tela PONTOS, `b` 2×); coluna `phase` no `walk_summary.csv`; PONTOS mostra a última medição de cada fase por ponto.
   - Canal automático: sem `channel=` no `config.txt`, SCAN no boot e fica com o `pan=` (ou a rede com mais beacons). `s` na LINK refaz.
   - Sessão = boot (`last_session.txt`). CSV com cabeçalho antigo é renomeado para `<nome>_old<n>.csv`.
-  - SD `/zigbee`: `devices.csv`, `config.txt` (`pan`, `channel` opcional, `rotation`), `points.txt`, `phase.txt`, `walk_summary.csv`, `walk_detail.csv`, `notes.csv`, `survey.csv`, `ab_test.csv`, `raw_<sessão>.csv`.
+  - SIST (v0.5): `include/ghupdate.h` (API `releases/latest`, JSON varrido à mão, TLS `setInsecure` + SHA-256 contra `SHA256SUMS.txt`); `include/espflash.h` (protocolo SLIP da ROM: SYNC, CHANGE_BAUD 460800, SPI_ATTACH, SET_PARAMS 4 MB, FLASH_BEGIN/DATA 1 KB/END, MD5 da ROM, reboot por LP_AON bit31). O app não pode se regravar sob o Launcher → baixa para `/firmwares` e o Thomas instala pelo Launcher. Wi-Fi próprio em `/zigbee/wifi.txt` (o Launcher cifra o dele). Tecla na busca do C6 pula para a SIST.
+  - SD `/zigbee`: `wifi.txt`, `c6/` (binários do C6), `devices.csv`, `config.txt` (`pan`, `channel` opcional, `rotation`), `points.txt`, `phase.txt`, `walk_summary.csv`, `walk_detail.csv`, `notes.csv`, `survey.csv`, `ab_test.csv`, `raw_<sessão>.csv`.
 
 ## Lições aprendidas (não repetir)
 - **M5Launcher 3.x**: instalação pelo WebUI/OTA grava o arquivo cru na partição de app → o arquivo principal tem que ser **app-only** (`firmware.bin`). Imagem mesclada/factory ali = boot loop. A imagem completa (`…-completo-esptool-0x0.bin`) é só para esptool em 0x0.
@@ -78,7 +80,7 @@ O firmware existe para **resolver a rede Zigbee de Araruama**: descobrir onde (e
   - **Airtime por dispositivo** em cada ponto (quadros/s e % do tráfego por origem; marcar os mmWave).
   - Um número de interferência por ponto (ED do canal + Wi-Fi sobreposto); auto-detecção do canal/PAN.
   - Checksum no fim das linhas da UART (em vez de protocolo binário completo).
-- **v0.5 — Atualização sem computador** (próxima; o Thomas escolheu publicar a linha de base antes, como v0.4): Cardputer baixa a última release do GitHub pelo Wi-Fi (repo será público); C6 gravado pelo Cardputer (ROM bootloader em D6/D7, inclusive a 1ª vez segurando BOOT; arquivo do SD) e C6 com dois apps (sonda + router) trocados por comando.
+- **v0.5 — Atualização sem computador** (publicada como v0.5.0, falta testar em hardware; o Thomas escolheu publicar a linha de base antes, como v0.4): Cardputer baixa a última release do GitHub pelo Wi-Fi (repo será público); C6 gravado pelo Cardputer (ROM bootloader em D6/D7, inclusive a 1ª vez segurando BOOT; arquivo do SD) e C6 com dois apps (sonda + router) trocados por comando.
 - **v0.6 — ZigRouter básico**: um bom router C6 (TX máximo, antena externa) com telemetria mínima, para o experimento "pôr C6 e medir a dependência de Tuya". O primeiro C6 segue como sonda independente.
 - **v0.7 — ZigRouter instrumentado e instalação**: vizinhos/LQI (Mgmt_Lqi), custo de rota, filhos, ping (sucesso/latência), nota de candidato 40/30/20/10; telemetria pelo próprio Zigbee (atributos próprios + converter externo no Z2M) → painel no HA e comparação contínua com a baseline.
 - **Fora do caminho principal** (só se fizer falta): descoberta genérica de outras redes, sniffer com hex/PCAP, protocolo binário completo, modo CANAIS completo, WebUI no iPad, Dial.
@@ -88,4 +90,5 @@ O firmware existe para **resolver a rede Zigbee de Araruama**: descobrir onde (e
 - v0.1.5/0.1.6: app, T1 e T2 rodam no Cardputer ADV.
 - v0.2.1: **ESP-NOW funcionou** (C6 ↔ Cardputer). UART/Grove ainda não testados. Walk test ainda não feito.
 - v0.4.0: não testada (inclui tudo da v0.3.0).
+- v0.5.0: não testada. A confirmar: `DL` pelo LP_AON leva o C6 à ROM; CHANGE_BAUD/MD5 da ROM do C6; download TLS no S3 sem PSRAM; troca de app.
 - v0.3.0: não testada. Dúvidas a confirmar no hardware: polaridade do LED; se promíscuo + ESP-NOW convivem no S3; se a janela de sono do Wi-Fi funciona com a coexistência ligada no C6.
