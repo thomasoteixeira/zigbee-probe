@@ -2332,6 +2332,8 @@ static void routerKeys(Keyboard_Class::KeysState &ks) {
   if (ks.enter && g_isRouter) rtSave();
 }
 
+static void toggleRaw();
+
 // ------------------------------------------------------------- menu (v0.7)
 // Lista vertical: ; . escolhem, ENTER ou / abre, numero abre direto,
 // ` (ESC), DEL, TAB ou , voltam.
