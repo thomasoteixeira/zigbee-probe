@@ -22,6 +22,11 @@
  *   ANT INT|EXT  seleciona antena ceramica (padrao) ou U.FL externa
  *   ECHO 0|1     espelha a saida tambem no USB (debug no Mac)
  *   PING
+ *
+ * Transportes: UART (cabo no header/Grove do Cardputer) e ESP-NOW (broadcast,
+ * canal Wi-Fi 1). O C6 liga com ESP-NOW ativo; no primeiro comando que chegar
+ * pela UART ele desliga o Wi-Fi para dar o radio inteiro ao 802.15.4.
+ * Pacote ESP-NOW: "ZF1" + tipo ('L' linhas do C6 | 'C' comando) [+ seq] + texto.
  */
 #include <stdio.h>
 #include <stdarg.h>
@@ -37,8 +42,13 @@
 #include "esp_ieee802154.h"
 #include "esp_timer.h"
 #include "nvs_flash.h"
+#include "freertos/semphr.h"
+#include "esp_wifi.h"
+#include "esp_now.h"
+#include "esp_event.h"
+#include "esp_netif.h"
 
-#define FW_VER      "0.1.0"
+#define FW_VER      "0.2.0"
 #define LINK_UART   UART_NUM_1
 #define LINK_TX     16      /* XIAO D6 */
 #define LINK_RX     17      /* XIAO D7 */
@@ -64,10 +74,37 @@ static volatile bool     s_busy;     /* durante survey */
 static bool s_echo;
 static uint8_t s_mac_seq = 0x5a;
 
+/* ---------------------------------------------------------- ESP-NOW */
+#define ENOW_CH 1
+static const uint8_t ENOW_MAGIC[3] = {'Z', 'F', '1'};
+static const uint8_t ENOW_BCAST[6] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
+static volatile bool s_enow_on;
+static SemaphoreHandle_t s_enow_mx;
+static uint8_t s_enow_buf[250];
+static int s_enow_len;           /* bytes de texto depois do cabecalho de 4 */
+static QueueHandle_t s_cmdq;     /* comandos que chegaram por ESP-NOW */
+static int s_last_cmd_seq = -1;
+static void enow_flush_locked(void)
+{
+    if (s_enow_len <= 0) return;
+    esp_now_send(ENOW_BCAST, s_enow_buf, 4 + s_enow_len);
+    s_enow_len = 0;
+}
+static void enow_push(const char *s, int n)
+{
+    if (!s_enow_on || n > 240) return;
+    xSemaphoreTake(s_enow_mx, portMAX_DELAY);
+    if (4 + s_enow_len + n > (int)sizeof(s_enow_buf)) enow_flush_locked();
+    memcpy(s_enow_buf + 4 + s_enow_len, s, n);
+    s_enow_len += n;
+    xSemaphoreGive(s_enow_mx);
+}
+
 /* ------------------------------------------------------------ saida */
 static void out_line(const char *s, int n)
 {
     uart_write_bytes(LINK_UART, s, n);
+    enow_push(s, n);
     if (s_echo) { fwrite(s, 1, n, stdout); fflush(stdout); }
 }
 
@@ -269,6 +306,65 @@ static void set_antenna(bool external)
     gpio_set_level(RF_ANT_SEL, external ? 1 : 0);
 }
 
+static void enow_recv(const esp_now_recv_info_t *info, const uint8_t *data, int len)
+{
+    if (len < 6 || memcmp(data, ENOW_MAGIC, 3) != 0 || data[3] != 'C') return;
+    int seq = data[4];
+    if (seq == s_last_cmd_seq) return;          /* o Cardputer manda cada comando 2x */
+    s_last_cmd_seq = seq;
+    char cmd[48];
+    int n = len - 5;
+    if (n > (int)sizeof(cmd) - 1) n = sizeof(cmd) - 1;
+    memcpy(cmd, data + 5, n);
+    cmd[n] = 0;
+    xQueueSend(s_cmdq, cmd, 0);
+}
+
+static void enow_start(void)
+{
+    esp_netif_init();
+    esp_event_loop_create_default();
+    wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
+    if (esp_wifi_init(&cfg) != ESP_OK) return;
+    esp_wifi_set_storage(WIFI_STORAGE_RAM);
+    esp_wifi_set_mode(WIFI_MODE_STA);
+    if (esp_wifi_start() != ESP_OK) return;
+    esp_wifi_set_channel(ENOW_CH, WIFI_SECOND_CHAN_NONE);
+    if (esp_now_init() != ESP_OK) return;
+    esp_now_register_recv_cb(enow_recv);
+    esp_now_peer_info_t peer = {0};
+    memcpy(peer.peer_addr, ENOW_BCAST, 6);
+    peer.channel = ENOW_CH;
+    peer.ifidx = WIFI_IF_STA;
+    peer.encrypt = false;
+    esp_now_add_peer(&peer);
+    memcpy(s_enow_buf, ENOW_MAGIC, 3);
+    s_enow_buf[3] = 'L';
+    s_enow_on = true;
+}
+
+static void enow_stop(void)
+{
+    if (!s_enow_on) return;
+    xSemaphoreTake(s_enow_mx, portMAX_DELAY);
+    s_enow_on = false;
+    s_enow_len = 0;
+    xSemaphoreGive(s_enow_mx);
+    esp_now_deinit();
+    esp_wifi_stop();
+}
+
+static void enow_task(void *arg)
+{
+    for (;;) {
+        vTaskDelay(pdMS_TO_TICKS(25));
+        if (!s_enow_on) continue;
+        xSemaphoreTake(s_enow_mx, portMAX_DELAY);
+        if (s_enow_on) enow_flush_locked();
+        xSemaphoreGive(s_enow_mx);
+    }
+}
+
 /* ----------------------------------------------------------- comandos */
 static void handle_cmd(char *line)
 {
@@ -290,6 +386,8 @@ static void handle_cmd(char *line)
         set_antenna(false); outf("OK,ANT INT");
     } else if (!strncmp(line, "ECHO ", 5)) {
         s_echo = line[5] == '1'; outf("OK,ECHO %d", s_echo);
+    } else if (!strcmp(line, "ENOW OFF")) {
+        enow_stop(); outf("OK,ENOW OFF");
     } else if (!strcmp(line, "PING")) {
         outf("OK,PONG " FW_VER);
     } else if (line[0]) {
@@ -300,13 +398,18 @@ static void handle_cmd(char *line)
 static void cmd_task(void *arg)
 {
     char line[48];
+    char qcmd[48];
     int pos = 0;
     uint8_t c;
     for (;;) {
-        if (uart_read_bytes(LINK_UART, &c, 1, pdMS_TO_TICKS(50)) == 1) {
+        if (xQueueReceive(s_cmdq, qcmd, 0) == pdTRUE) handle_cmd(qcmd);
+        if (uart_read_bytes(LINK_UART, &c, 1, pdMS_TO_TICKS(20)) == 1) {
             if (c == '\n' || c == '\r') {
                 line[pos] = 0;
-                if (pos) handle_cmd(line);
+                if (pos) {
+                    if (s_enow_on) enow_stop();     /* tem cabo: radio todo para o Zigbee */
+                    handle_cmd(line);
+                }
                 pos = 0;
             } else if (pos < (int)sizeof(line) - 1) {
                 line[pos++] = c;
@@ -364,6 +467,9 @@ void app_main(void)
     uart_set_pin(LINK_UART, LINK_TX, LINK_RX, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE);
 
     s_rxq = xQueueCreate(64, sizeof(rx_item_t));
+    s_cmdq = xQueueCreate(8, 48);
+    s_enow_mx = xSemaphoreCreateMutex();
+    enow_start();
 
     esp_ieee802154_enable();
     esp_ieee802154_set_promiscuous(true);
@@ -374,4 +480,5 @@ void app_main(void)
     outf("OK,BOOT ZigProbe " FW_VER);
     xTaskCreate(rx_task, "rx", 4096, NULL, 10, NULL);
     xTaskCreate(cmd_task, "cmd", 3072, NULL, 9, NULL);
+    xTaskCreate(enow_task, "enow", 3072, NULL, 8, NULL);
 }

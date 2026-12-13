@@ -1,4 +1,4 @@
-# TH Zigbee Field Analyzer — v0.1
+# TH Zigbee Field Analyzer — v0.2
 
 Diagnóstico da rede Zigbee de Araruama com **Cardputer ADV + Seeed XIAO ESP32-C6**.
 
@@ -11,7 +11,11 @@ Diagnóstico da rede Zigbee de Araruama com **Cardputer ADV + Seeed XIAO ESP32-C
 
 A sonda **não entra na rede** e **não usa a chave de rede**. Ela só lê o que todo rádio Zigbee vê: endereço de origem, RSSI, LQI e beacons.
 
-## Ligação (v0.1 = UART)
+## Ligação
+
+O Cardputer procura o C6 ao mesmo tempo **pelo cabo** e **por ESP-NOW**, e usa o primeiro que responder. No topo da tela aparece `C6 cabo` ou `C6 ENOW`.
+
+### Pelo cabo (recomendado para medir)
 
 | XIAO C6 | Cardputer (header traseiro) | ou Cardputer (Grove) |
 |---|---|---|
@@ -21,6 +25,17 @@ A sonda **não entra na rede** e **não usa a chave de rede**. Ela só lê o que
 | 5V | 5V | 5V |
 
 O Cardputer testa sozinho as quatro combinações (G15/G13, G13/G15, G1/G2, G2/G1). Se ligar invertido, ele acha do mesmo jeito.
+
+### Sem fio (ESP-NOW)
+
+Alimente o C6 sozinho (USB ou bateria) e ligue o Cardputer sem cabo entre eles. O link usa o canal Wi-Fi 1 (longe do Zigbee 25).
+
+Limitações, por física do rádio:
+- O C6 tem **um rádio só** para Zigbee e Wi-Fi. Com ESP-NOW ativo ele reparte o tempo entre os dois e **perde parte dos pacotes Zigbee**. Para o walk test, use o cabo.
+- O S3 do Cardputer também fica preso no canal 1, então o **monitor de Wi-Fi no canal 13 fica desligado** nesse modo.
+- Uso ideal: deixar o C6 fixo num cômodo (ex.: onde um router novo seria instalado) e ler de longe.
+
+Assim que o C6 recebe um comando pelo cabo, ele desliga o próprio Wi-Fi e dedica o rádio inteiro ao Zigbee.
 
 ## Instalação
 
@@ -62,6 +77,8 @@ B,ch,rssi,lqi,pan,src,rcap,depth,edcap,extpan
 E,ch,avg,max
 S,begin|end
 ```
-Comandos: `CH n`, `SURVEY`, `BEACON`, `ANT INT|EXT`, `ECHO 0|1`, `PING`.
+Comandos: `CH n`, `SURVEY`, `BEACON`, `ANT INT|EXT`, `ECHO 0|1`, `ENOW OFF`, `PING`.
+
+Pacote ESP-NOW (broadcast, canal 1): `ZF1` + tipo (`L` = linhas do C6, `C` = comando) + [seq, só em comandos] + texto.
 
 O mesmo protocolo de linhas vai servir para os outros transportes (ESP-NOW, USB), sem mudar a lógica do app.

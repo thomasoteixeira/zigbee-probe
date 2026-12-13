@@ -21,8 +21,11 @@
 #include <vector>
 #include <algorithm>
 #include "bootdiag.h"
+#include <esp_now.h>
+#include <esp_wifi.h>
+#include "freertos/stream_buffer.h"
 
-#define APP_VER "0.1.6"
+#define APP_VER "0.2.0"
 
 // ---------------------------------------------------------------- config
 static uint8_t  g_channel = 25;
@@ -41,6 +44,19 @@ static bool g_skipSd = false, g_skipWifi = false;
 static bool g_sdOk = false;
 static int  g_linkRx = -1, g_linkTx = -1;
 static bool g_linkOk = false;
+
+// ------------------------------------------------------------ transporte
+// O C6 pode estar no cabo (UART no header ou na Grove) ou solto, falando por
+// ESP-NOW. O protocolo de linhas e o mesmo nos dois casos.
+enum Transport { T_NONE, T_UART, T_ENOW };
+static Transport g_transport = T_NONE;
+static const uint8_t ENOW_MAGIC[3] = {'Z', 'F', '1'};
+static const uint8_t ENOW_BCAST[6] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
+static const int ENOW_CH = 1;   // longe do Zigbee 25 (2475 MHz) para nao poluir a medicao
+static StreamBufferHandle_t g_enowRx = nullptr;
+static bool g_enowOn = false;
+static uint8_t g_enowSeq = 0;
+static volatile uint32_t g_enowPk = 0;
 static uint32_t g_lastHb = 0;
 static String g_probeVer = "?";
 static uint32_t g_fps = 0, g_aps = 0, g_framesTotal = 0;
@@ -164,6 +180,7 @@ static int wifiChForZigbee(int zch) {
 }
 
 static void wifiMonStart() {
+  if (g_transport == T_ENOW) return;
   g_wifiMonCh = wifiChForZigbee(g_channel);
   WiFi.mode(WIFI_STA);
   WiFi.disconnect();
@@ -271,9 +288,73 @@ static void setStatus(const String &s, uint32_t ms = 2500) {
 static void beep(int f = 2000, int ms = 60) { M5Cardputer.Speaker.tone(f, ms); }
 
 // ----------------------------------------------------------- link com C6
+static void enowRecv(const esp_now_recv_info_t *info, const uint8_t *data, int len) {
+  if (len < 5 || memcmp(data, ENOW_MAGIC, 3) != 0 || data[3] != 'L') return;
+  g_enowPk++;
+  if (g_enowRx) xStreamBufferSend(g_enowRx, data + 4, len - 4, 0);
+}
+
+static bool enowStart() {
+  if (g_enowOn) return true;
+  if (!g_enowRx) g_enowRx = xStreamBufferCreate(8192, 1);
+  WiFi.mode(WIFI_STA);
+  WiFi.disconnect();
+  esp_wifi_set_promiscuous(false);
+  esp_wifi_set_channel(ENOW_CH, WIFI_SECOND_CHAN_NONE);
+  if (esp_now_init() != ESP_OK) return false;
+  esp_now_register_recv_cb(enowRecv);
+  esp_now_peer_info_t peer = {};
+  memcpy(peer.peer_addr, ENOW_BCAST, 6);
+  peer.channel = ENOW_CH;
+  peer.ifidx = WIFI_IF_STA;
+  peer.encrypt = false;
+  esp_now_add_peer(&peer);
+  g_enowOn = true;
+  return true;
+}
+
+static void enowStop() {
+  if (!g_enowOn) return;
+  esp_now_unregister_recv_cb();
+  esp_now_deinit();
+  g_enowOn = false;
+}
+
 static void linkSend(const char *cmd) {
+  if (g_transport == T_ENOW) {
+    // magic + 'C' + seq + texto; enviado 2x (broadcast nao tem retry), o C6 descarta repetidos pelo seq
+    uint8_t b[64];
+    memcpy(b, ENOW_MAGIC, 3);
+    b[3] = 'C';
+    b[4] = ++g_enowSeq;
+    size_t n = strnlen(cmd, sizeof(b) - 5);
+    memcpy(b + 5, cmd, n);
+    esp_now_send(ENOW_BCAST, b, 5 + n);
+    delay(4);
+    esp_now_send(ENOW_BCAST, b, 5 + n);
+    return;
+  }
   Link.print(cmd);
   Link.print('\n');
+}
+
+// le o que chegou por ESP-NOW procurando um heartbeat do C6
+static bool enowHeard() {
+  if (!g_enowRx) return false;
+  static String buf;
+  uint8_t tmp[256];
+  size_t n;
+  while ((n = xStreamBufferReceive(g_enowRx, tmp, sizeof(tmp), 0)) > 0) {
+    for (size_t i = 0; i < n; i++) {
+      char c = tmp[i];
+      if (c == '\n') {
+        bool ok = buf.startsWith("H,") || buf.startsWith("OK,");
+        buf = "";
+        if (ok) return true;
+      } else if (buf.length() < 80) buf += c;
+    }
+  }
+  return false;
 }
 
 static bool tryLink(int rx, int tx) {
@@ -304,6 +385,7 @@ static bool tryLink(int rx, int tx) {
 static void findProbe() {
   // header traseiro (G13/G15) nas duas orientacoes, depois Grove (G1/G2)
   const int pairs[][2] = {{15, 13}, {13, 15}, {1, 2}, {2, 1}};
+  bool enow = enowStart();
   for (int round = 0; !g_linkOk; round++) {
     for (auto &p : pairs) {
       canvas.fillSprite(TFT_BLACK);
@@ -312,7 +394,8 @@ static void findProbe() {
       canvas.printf("TH ZIGBEE FIELD %s\n\n", APP_VER);
       canvas.setTextColor(TFT_WHITE);
       canvas.printf(" Procurando ZigProbe (C6)...\n\n");
-      canvas.printf(" RX=G%d  TX=G%d\n\n", p[0], p[1]);
+      canvas.printf(" cabo: RX=G%d TX=G%d\n", p[0], p[1]);
+      canvas.printf(" ESP-NOW: %s (canal %d)\n\n", enow ? "ouvindo" : "ERRO", ENOW_CH);
       canvas.setTextColor(TFT_DARKGREY);
       canvas.printf(" C6 D6(TX) -> RX do Cardputer\n C6 D7(RX) <- TX do Cardputer\n GND comum, 3V3 ou 5V\n");
       canvas.printf("\n SD: %s  devices: %d", g_sdOk ? "ok" : "SEM SD", (int)g_reg.size());
@@ -323,6 +406,14 @@ static void findProbe() {
       canvas.pushSprite(0, 0);
       if (tryLink(p[0], p[1])) {
         g_linkOk = true;
+        g_transport = T_UART;
+        enowStop();
+        break;
+      }
+      if (enow && enowHeard()) {
+        g_linkOk = true;
+        g_transport = T_ENOW;
+        Link.end();
         break;
       }
     }
@@ -400,10 +491,22 @@ static void handleLine(char *line) {
 
 static char g_lb[200];
 static int g_lbn = 0;
+static void feedChar(char c);
 static void pollLink() {
+  if (g_transport == T_ENOW) {
+    uint8_t tmp[256];
+    size_t n;
+    int guard = 16;
+    while (guard-- && g_enowRx && (n = xStreamBufferReceive(g_enowRx, tmp, sizeof(tmp), 0)) > 0)
+      for (size_t i = 0; i < n; i++) feedChar((char)tmp[i]);
+    return;
+  }
   int budget = 4000;
-  while (Link.available() && budget--) {
-    char c = Link.read();
+  while (Link.available() && budget--) feedChar(Link.read());
+}
+
+static void feedChar(char c) {
+  {
     if (c == '\n') {
       g_lb[g_lbn] = 0;
       if (g_lbn) handleLine(g_lb);
@@ -436,7 +539,7 @@ static void drawHeader(const char *title) {
   canvas.printf("ch%d %3luf/s", g_channel, (unsigned long)g_fps);
   canvas.setCursor(150, 2);
   canvas.setTextColor(alive ? TFT_GREEN : TFT_RED);
-  canvas.print(alive ? "C6 ok" : "C6 --");
+  canvas.print(alive ? (g_transport == T_ENOW ? "C6 ENOW" : "C6 cabo") : "C6 --");
   if (g_rawLog) {
     canvas.setTextColor(TFT_RED);
     canvas.setCursor(190, 2);
@@ -476,9 +579,14 @@ static void drawLive() {
   canvas.setTextColor(TFT_LIGHTGREY);
   canvas.setCursor(3, 15);
   canvas.printf("ouvidos: %d  routers: %d", (int)idx.size(), routers);
-  canvas.setTextColor(g_wifiPps > 300 ? TFT_ORANGE : TFT_MAGENTA);
   canvas.setCursor(140, 15);
-  canvas.printf("WiFi%d %lup/s %d", g_wifiMonCh, (unsigned long)g_wifiPps, g_wifiMaxRssi);
+  if (g_wifiMonOn) {
+    canvas.setTextColor(g_wifiPps > 300 ? TFT_ORANGE : TFT_MAGENTA);
+    canvas.printf("WiFi%d %lup/s %d", g_wifiMonCh, (unsigned long)g_wifiPps, g_wifiMaxRssi);
+  } else {
+    canvas.setTextColor(TFT_DARKGREY);
+    canvas.print("WiFi mon: off");
+  }
   char buf[24];
   int y = 26;
   for (size_t k = 0; k < idx.size() && y < 120; k++, y += 9) {
@@ -703,7 +811,8 @@ static void wifiScan() {
     }
   }
   WiFi.scanDelete();
-  wifiMonStart();
+  if (g_transport == T_ENOW) esp_wifi_set_channel(ENOW_CH, WIFI_SECOND_CHAN_NONE);
+  else wifiMonStart();
 }
 
 // Wi-Fi que encosta no canal Zigbee (20 MHz de largura)
