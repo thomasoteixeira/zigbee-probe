@@ -47,25 +47,31 @@ Zigbee2MQTT (adaptador ember, Sonoff Dongle Plus V2), **canal 25**, PAN **0x238b
 - Mac do usuário é Intel (sem Homebrew). C6 é gravado pelo Chrome (esptool-js) em 0x0; Cardputer pelo WebUI do Launcher (ele usa o iPhone).
 - Mudar config no `sdkconfig.defaults` do C6 nem sempre vale: o PlatformIO impõe a tabela de partições (hoje `factory` 1 MB; app ~846 KB).
 
-## Roadmap (validado com o Thomas em 13/12/2026)
-Ordem: **v0.3 → v0.4 → v0.5**, depois v0.6.
-1. **v0.3 — ESP-NOW confiável**
-   - ESP-NOW no mesmo canal Wi-Fi monitorado (ex.: 13), filtrando os próprios pacotes, para o Cardputer voltar a medir Wi-Fi no modo sem fio.
-   - C6 envia **resumos por router 1×/s** em vez de cada frame.
-   - Janelas: ouvir Zigbee com Wi-Fi parado (~1,8 s) e reportar (~0,2 s); comandos com reenvio até ACK.
-   - **Teste A/B embutido** cabo × ESP-NOW no mesmo ponto, mostrando % de frames perdidos (meta < 5%). Cabo continua sendo a referência.
-2. **v0.4 — Canais**
-   - Auto-detecção da rede: varrer 11–26 com beacon request até achar o PAN; `config.txt` vira opcional.
-   - Modo CANAIS por ponto: ED dos 16 canais Zigbee + ocupação Wi-Fi por canal 1–13 (hopping promíscuo) + lista de APs (canal, RSSI).
-   - Relatório pontos × canais com recomendação. **Só medição pelo ar** (sem API do UniFi); depois o Claude compara com a configuração real do UniFi antes de propor mudanças.
-   - Prioridade: ajustar canais dos APs (barato, reversível). Troca de canal Zigbee só com dados fortes. O Z2M (ember) faz broadcast de troca de canal, mas dispositivos a bateria/alguns modelos podem precisar re-parear. Ficar em canais ZLL 11/15/20/25.
-3. **v0.5 — Atualização sem Mac**
-   - Repo será **público** (decisão do Thomas; ele muda a visibilidade). Cardputer baixa a última release do GitHub pelo Wi-Fi e se atualiza.
-   - C6 gravado pelo Cardputer: pelo cabo (C6 reinicia em modo download; ROM bootloader em D6/D7; arquivo do SD) e OTA via ESP-NOW (exige tabela com 2 partições OTA → uma última gravação pelo Mac).
-   - Permite alternar o C6 entre ZigProbe e ZigRouter.
-4. **v0.6 — Fase 2: C6 como router de teste** (aprovado entrar na **rede real**)
-   - Firmware ZigRouter (esp-zigbee-sdk), permit join no Z2M; mede vizinhos/LQI nos dois sentidos, custo de rota até o coordenador, filhos, ping com taxa de sucesso e latência; 24–48 h no ponto candidato; telemetria via ESP-NOW e/ou HA. Sair da rede de forma limpa no fim. Evolui para o router definitivo.
-- Transporte USB entre as placas: descartado (a v0.5 cobre).
+## Foco (regra do Thomas, 13/12/2026)
+O firmware existe para **resolver a rede Zigbee de Araruama**: descobrir onde (e se) colocar routers C6 e medir o antes/depois. Funcionalidade que não ajuda a responder uma das 5 perguntas abaixo sai do caminho principal.
+1. Onde está fraco? 2. Por quê (cobertura, router ruim, dispositivo tagarela, interferência)? 3. Onde pôr o C6 para cobrir o buraco com boa ligação à malha? 4. Melhorou (mesmos pontos, baseline × depois)? 5. Continua bom (routers C6 definitivos instrumentados reportando pelo próprio Zigbee ao Z2M/HA)?
+
+## Linha de base lógica (Z2M, 13/12/2026)
+- Tráfego: os **12 sensores mmWave `_TZE204_qasjif9e` geram ~97% das mensagens** (~0,8 msg/s cada, ~10 msg/s no total), inclusive de madrugada sem ninguém (reportam distância/iluminância o tempo todo). O resto da rede soma ~0,3 msg/s.
+- Erros de rota: ~1.090 `ROUTE_ERROR_MANY_TO_ONE_ROUTE_FAILURE` em 5 dias de log; **~90% vêm desses mesmos 12 sensores** + os 2 interruptores TS0601 (Corredor Térreo Principal, Mezanino Escada Superior). 127 de um nwk 0x0447 (1095) que não está no `database.db`.
+- Coordenador: `ASH_NCP_FATAL_ERROR` / adaptador reiniciou em 13/12 03:16.
+- Mudos há semanas (bateria ou órfãos; o último LQI era razoável, então pode não ser rádio): Cozinha Temperatura (~125 d), Área Gourmet Porta Fundos Esquerda (~87 d) e Direita (~72 d), Lavanderia Temperatura (~37 d), Área Gourmet Temperatura (~35 d), Suíte Pomar Temperatura (~31 d), Lavanderia Porta (~17 d).
+- LQI baixo no último salto (≤ 84): Mezanino Banheiro Superior Tomada 68, Suíte Lagoa Banheiro Tomada/Porta e Cama Direita 72–76, Suíte Master Varanda/Presença Banheiro 76, Suíte Master Cama Esquerda 84.
+- Logs do Z2M giram a cada ~30 min (10 MB) por causa do volume; histórico curto.
+- Hipótese principal: **congestionamento pelos mmWave**, mais que falta de cobertura. Testar antes de instalar routers.
+
+## Roadmap focado (aprovado em 13/12/2026, substitui o anterior)
+- **v0.3 — ESP-NOW confiável** (feita, falta testar em hardware).
+- **v0.4 — Linha de base física de Araruama**
+  - Pontos fixos com nome (`/zigbee/points.txt`: cômodos + locais dos sensores problemáticos), notas digitadas, sessão marcada como baseline, tela antes × depois por ponto.
+  - **Airtime por dispositivo** em cada ponto (quadros/s e % do tráfego por origem; marcar os mmWave) — mede o congestionamento no ar, não só no coordenador.
+  - Um número de interferência por ponto (ED do canal + Wi-Fi sobreposto); auto-detecção do canal/PAN.
+  - Checksum no fim das linhas da UART (em vez de protocolo binário completo).
+- **v0.5 — Atualização sem computador**: Cardputer pelo GitHub (repo será público); C6 gravado pelo Cardputer (ROM bootloader em D6/D7, inclusive a 1ª vez segurando BOOT) e C6 com dois apps (sonda + router) trocados por comando.
+- **v0.6 — Router de teste**: ZigRouter num **segundo C6** (o primeiro segue como sonda independente); vizinhos/LQI (Mgmt_Lqi), custo de rota, filhos, ping (sucesso/latência); nota de candidato 40% ligação à malha / 30% ganho de cobertura / 20% interferência / 10% redundância.
+- **v0.7 — Instalação e acompanhamento**: routers definitivos instrumentados reportando pelo Zigbee (atributos próprios + converter externo no Z2M) → painel no HA e comparação contínua com a baseline.
+- **Fora do caminho principal** (só se fizer falta): descoberta genérica de outras redes, sniffer com hex/PCAP, protocolo binário completo, modo CANAIS completo, WebUI no iPad, Dial.
+- Experimento recomendado antes do v0.6 (não precisa de firmware): reduzir o tráfego dos mmWave (opções de report no Z2M ou desligar alguns por uma noite) e comparar erros de rota/disponibilidade.
 
 ## Status de testes em hardware
 - v0.1.5/0.1.6: app, T1 e T2 rodam no Cardputer ADV.
