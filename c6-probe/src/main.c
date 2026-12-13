@@ -47,8 +47,10 @@
 #include "esp_now.h"
 #include "esp_event.h"
 #include "esp_netif.h"
+#include "esp_coexist.h"
+#include "driver/usb_serial_jtag.h"
 
-#define FW_VER      "0.2.0"
+#define FW_VER      "0.2.1"
 #define LINK_UART   UART_NUM_1
 #define LINK_TX     16      /* XIAO D6 */
 #define LINK_RX     17      /* XIAO D7 */
@@ -84,10 +86,13 @@ static uint8_t s_enow_buf[250];
 static int s_enow_len;           /* bytes de texto depois do cabecalho de 4 */
 static QueueHandle_t s_cmdq;     /* comandos que chegaram por ESP-NOW */
 static int s_last_cmd_seq = -1;
+static volatile uint32_t s_enow_tx, s_enow_txerr, s_enow_rx;
+static const char *s_enow_state = "init";
 static void enow_flush_locked(void)
 {
     if (s_enow_len <= 0) return;
-    esp_now_send(ENOW_BCAST, s_enow_buf, 4 + s_enow_len);
+    if (esp_now_send(ENOW_BCAST, s_enow_buf, 4 + s_enow_len) == ESP_OK) s_enow_tx++;
+    else s_enow_txerr++;
     s_enow_len = 0;
 }
 static void enow_push(const char *s, int n)
@@ -105,7 +110,7 @@ static void out_line(const char *s, int n)
 {
     uart_write_bytes(LINK_UART, s, n);
     enow_push(s, n);
-    if (s_echo) { fwrite(s, 1, n, stdout); fflush(stdout); }
+    if (s_echo || usb_serial_jtag_is_connected()) { fwrite(s, 1, n, stdout); fflush(stdout); }
 }
 
 static void outf(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
@@ -308,6 +313,7 @@ static void set_antenna(bool external)
 
 static void enow_recv(const esp_now_recv_info_t *info, const uint8_t *data, int len)
 {
+    s_enow_rx++;
     if (len < 6 || memcmp(data, ENOW_MAGIC, 3) != 0 || data[3] != 'C') return;
     int seq = data[4];
     if (seq == s_last_cmd_seq) return;          /* o Cardputer manda cada comando 2x */
@@ -320,27 +326,42 @@ static void enow_recv(const esp_now_recv_info_t *info, const uint8_t *data, int 
     xQueueSend(s_cmdq, cmd, 0);
 }
 
+#define ENOW_TRY(step, x) do { esp_err_t _e = (x); if (_e != ESP_OK) { \
+        s_enow_state = step; outf("ERR,ENOW %s %s", step, esp_err_to_name(_e)); return; } } while (0)
 static void enow_start(void)
 {
     esp_netif_init();
     esp_event_loop_create_default();
     wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
-    if (esp_wifi_init(&cfg) != ESP_OK) return;
+    ENOW_TRY("wifi_init", esp_wifi_init(&cfg));
     esp_wifi_set_storage(WIFI_STORAGE_RAM);
-    esp_wifi_set_mode(WIFI_MODE_STA);
-    if (esp_wifi_start() != ESP_OK) return;
-    esp_wifi_set_channel(ENOW_CH, WIFI_SECOND_CHAN_NONE);
-    if (esp_now_init() != ESP_OK) return;
+    ENOW_TRY("set_mode", esp_wifi_set_mode(WIFI_MODE_STA));
+    ENOW_TRY("wifi_start", esp_wifi_start());
+#if CONFIG_ESP_COEX_SW_COEXIST_ENABLE
+    /* igual ao gateway Zigbee da Espressif: sem isso o 802.15.4 em RX continuo
+       segura o radio e o Wi-Fi/ESP-NOW quase nunca transmite */
+    esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
+    esp_coex_wifi_i154_enable();
+#else
+    outf("ERR,ENOW coexistencia desligada no build");
+#endif
+    ENOW_TRY("set_channel", esp_wifi_set_channel(ENOW_CH, WIFI_SECOND_CHAN_NONE));
+    ENOW_TRY("now_init", esp_now_init());
     esp_now_register_recv_cb(enow_recv);
     esp_now_peer_info_t peer = {0};
     memcpy(peer.peer_addr, ENOW_BCAST, 6);
     peer.channel = ENOW_CH;
     peer.ifidx = WIFI_IF_STA;
     peer.encrypt = false;
-    esp_now_add_peer(&peer);
+    ENOW_TRY("add_peer", esp_now_add_peer(&peer));
     memcpy(s_enow_buf, ENOW_MAGIC, 3);
     s_enow_buf[3] = 'L';
+    s_enow_state = "on";
     s_enow_on = true;
+    uint8_t mac[6];
+    esp_wifi_get_mac(WIFI_IF_STA, mac);
+    outf("OK,ENOW on canal %d mac %02x:%02x:%02x:%02x:%02x:%02x", ENOW_CH,
+         mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
 }
 
 static void enow_stop(void)
@@ -352,6 +373,7 @@ static void enow_stop(void)
     xSemaphoreGive(s_enow_mx);
     esp_now_deinit();
     esp_wifi_stop();
+    s_enow_state = "off (cabo)";
 }
 
 static void enow_task(void *arg)
@@ -431,6 +453,8 @@ static void rx_task(void *arg)
             last_hb = now;
             outf("H," FW_VER ",%u,%" PRIu32 ",%" PRIu32 ",%" PRIu32 ",%" PRIu32,
                  s_ch, s_frames, s_drops, s_acks_win, s_frames_win);
+            outf("N,%s,%" PRIu32 ",%" PRIu32 ",%" PRIu32, s_enow_state,
+                 s_enow_tx, s_enow_txerr, s_enow_rx);
             s_acks_win = 0;
             s_frames_win = 0;
         }
@@ -477,6 +501,7 @@ void app_main(void)
     esp_ieee802154_set_coordinator(false);
     radio_listen(s_ch);
 
+    vTaskDelay(pdMS_TO_TICKS(1500));   /* da tempo do monitor serial abrir */
     outf("OK,BOOT ZigProbe " FW_VER);
     xTaskCreate(rx_task, "rx", 4096, NULL, 10, NULL);
     xTaskCreate(cmd_task, "cmd", 3072, NULL, 9, NULL);

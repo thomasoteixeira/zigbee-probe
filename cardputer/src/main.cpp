@@ -25,7 +25,7 @@
 #include <esp_wifi.h>
 #include "freertos/stream_buffer.h"
 
-#define APP_VER "0.2.0"
+#define APP_VER "0.2.1"
 
 // ---------------------------------------------------------------- config
 static uint8_t  g_channel = 25;
@@ -57,6 +57,7 @@ static StreamBufferHandle_t g_enowRx = nullptr;
 static bool g_enowOn = false;
 static uint8_t g_enowSeq = 0;
 static volatile uint32_t g_enowPk = 0;
+static volatile uint32_t g_enowAny = 0;
 static uint32_t g_lastHb = 0;
 static String g_probeVer = "?";
 static uint32_t g_fps = 0, g_aps = 0, g_framesTotal = 0;
@@ -289,6 +290,7 @@ static void beep(int f = 2000, int ms = 60) { M5Cardputer.Speaker.tone(f, ms); }
 
 // ----------------------------------------------------------- link com C6
 static void enowRecv(const esp_now_recv_info_t *info, const uint8_t *data, int len) {
+  g_enowAny++;
   if (len < 5 || memcmp(data, ENOW_MAGIC, 3) != 0 || data[3] != 'L') return;
   g_enowPk++;
   if (g_enowRx) xStreamBufferSend(g_enowRx, data + 4, len - 4, 0);
@@ -395,7 +397,8 @@ static void findProbe() {
       canvas.setTextColor(TFT_WHITE);
       canvas.printf(" Procurando ZigProbe (C6)...\n\n");
       canvas.printf(" cabo: RX=G%d TX=G%d\n", p[0], p[1]);
-      canvas.printf(" ESP-NOW: %s (canal %d)\n\n", enow ? "ouvindo" : "ERRO", ENOW_CH);
+      canvas.printf(" ESP-NOW: %s (canal %d)\n", enow ? "ouvindo" : "ERRO", ENOW_CH);
+      canvas.printf("   pacotes: %lu  do C6: %lu\n\n", (unsigned long)g_enowAny, (unsigned long)g_enowPk);
       canvas.setTextColor(TFT_DARKGREY);
       canvas.printf(" C6 D6(TX) -> RX do Cardputer\n C6 D7(RX) <- TX do Cardputer\n GND comum, 3V3 ou 5V\n");
       canvas.printf("\n SD: %s  devices: %d", g_sdOk ? "ok" : "SEM SD", (int)g_reg.size());
