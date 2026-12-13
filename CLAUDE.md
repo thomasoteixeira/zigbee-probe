@@ -75,6 +75,7 @@ O firmware existe para **resolver a rede Zigbee de Araruama**: descobrir onde (e
   - End devices: pais = 8 interruptores, 2 mmWave, 1 coordenador, 11 não encontrados (os mudos + filhos de routers que não responderam).
   - 47 de ~50 routers Tuya **não respondem a pedido de tabela de rotas** (Mgmt_Rtg); só a tabela de vizinhos (Mgmt_Lqi) funciona. Os C6 devem responder às duas.
 - Experimentos baratos antes dos C6: `advanced.transmit_power: 20` no Z2M (reversível) e verificar se o dongle está com extensão USB e fora do rack metálico; repetir o networkmap e comparar.
+- **13/12 15h15: `advanced.transmit_power: 20` aplicado no Z2M** (backup `configuration.yaml.bak-20261213-txpower`; reiniciou sem erro). O herdsman usa 5 dBm ao formar a rede quando o campo está vazio (`radioTxPower: transmitPower || 5`), então a rede provavelmente rodava a 5 dBm. Comparar com um networkmap novo à noite.
 - Leitura: dois problemas somados — **backbone fraco** (routers Tuya ruins, interruptores e mmWave) e **carga alta** dos mmWave (~0,6 msg/s cada, sem opção de reduzir no Z2M 2.14.4: o converter `ZY-M100-S_2` não expõe intervalo de relatório).
 
 ## Objetivo dos routers C6 (decisão do Thomas, 13/12/2026)
