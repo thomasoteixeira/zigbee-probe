@@ -5,21 +5,31 @@
  * (que nao sao criptografados) e manda o resultado para o Cardputer.
  * Nao entra na rede e nao precisa da chave de rede.
  *
- * Protocolo (linhas ASCII terminadas em \n, campos separados por virgula):
- *   H,ver,ch,frames,drops,acks_1s,frames_1s,wch      heartbeat (1 Hz)
+ * Protocolo (linhas ASCII terminadas em "*XX\n", XX = XOR dos caracteres
+ * antes do '*', em hex; campos separados por virgula):
+ *   H,ver,ch,frames,drops,acks_1s,frames_1s,wch,air_us   heartbeat (1 Hz);
+ *                                    air_us = tempo de ar de todos os quadros
+ *                                    ouvidos no ultimo segundo (inclui ACKs)
  *   N,estado,tx,txerr,rx,wch,intervalo,janela        status do ESP-NOW (1 Hz)
- *   D,ch,rssi,lqi,pan,macsrc,macdst,nwksrc,nwkdst,radius,nft,ieee   (so cabo)
- *   C,ch,rssi,lqi,pan,macsrc,macdst,cmd                              (so cabo)
- *   B,ch,rssi,lqi,pan,src,rcap,depth,edcap,extpan                    (so cabo)
- *   R,ch,src,pan,n,rssi_med,rssi_max,lqi,flags,ieee  resumo por origem, 1x/s
- *                                                    (so ESP-NOW; flags 1=beacon
- *                                                    2=dados 4=comando MAC)
- *   E,ch,avg,max                                     energy detect (survey)
- *   S,begin|end                                      inicio/fim do survey
- *   OK,<texto> / ERR,<texto>                         respostas a comandos
+ *   D,ch,rssi,lqi,pan,macsrc,macdst,nwksrc,nwkdst,radius,nft,ieee,len (so cabo)
+ *   C,ch,rssi,lqi,pan,macsrc,macdst,cmd,len                          (so cabo)
+ *   B,ch,rssi,lqi,pan,src,rcap,depth,edcap,extpan,len                (so cabo)
+ *   R,ch,src,pan,n,rssi_med,rssi_max,lqi,flags,ieee,bytes
+ *                                    resumo por transmissor (MAC), 1x/s, so
+ *                                    ESP-NOW; flags 1=beacon 2=dados 4=cmd MAC
+ *   O,ch,nwksrc,pan,n                quadros de dados por ORIGEM (NWK), 1x/s,
+ *                                    so ESP-NOW (no cabo sai no D)
+ *   E,ch,avg,max                     energy detect (survey)
+ *   I,ch,n,avg,p50,p90,max,busy      energy detect no canal atual (comando ED);
+ *                                    busy = % das amostras >= -82 dBm
+ *   P,ch,pan,extpan,n,rssi_max       rede achada pelo SCAN
+ *   S,begin|end|scan_begin|scan_end  inicio/fim do survey e do scan
+ *   OK,<texto> / ERR,<texto>         respostas a comandos
  *
  * Comandos aceitos (Cardputer -> C6):
  *   CH <11-26>        troca o canal Zigbee
+ *   ED [n]            n amostras de 4 ms de energia no canal atual (padrao 40)
+ *   SCAN              beacon request em 11..26, lista as redes (P) e volta
  *   SURVEY            varre 11..26 medindo energia e volta ao canal atual
  *   BEACON            envia um Beacon Request (todos os routers respondem)
  *   ANT INT|EXT       antena ceramica (padrao) ou U.FL externa
@@ -30,6 +40,7 @@
  *   LED 0|1           apaga/liga o LED
  *   KA                keepalive silencioso (o Cardputer manda a cada 3 s)
  *   PING
+ * Comandos podem vir com "*XX" no fim (mesmo checksum); se vier errado, ERR,ck.
  *
  * Transportes: UART (cabo no header/Grove do Cardputer) e ESP-NOW (broadcast).
  * O C6 liga com ESP-NOW no canal Wi-Fi 1. O Cardputer depois pede WCH para o
@@ -44,7 +55,7 @@
  *
  * LED (amarelo, GPIO15), em ordem de prioridade:
  *   3 piscadas rapidas            ligou
- *   pisca rapido (10 Hz)          survey em andamento
+ *   pisca rapido (10 Hz)          survey/scan em andamento
  *   5 piscadas a cada 2 s         erro no Wi-Fi/ESP-NOW
  *   aceso 1 s / apagado 1 s       nenhum quadro Zigbee nos ultimos 5 s
  *   aceso fixo, cintilando        cabo ligado (cada quadro Zigbee apaga 15 ms)
@@ -73,7 +84,7 @@
 #include "esp_coexist.h"
 #include "driver/usb_serial_jtag.h"
 
-#define FW_VER      "0.3.0"
+#define FW_VER      "0.4.0"
 #define LINK_UART   UART_NUM_1
 #define LINK_TX     16      /* XIAO D6 */
 #define LINK_RX     17      /* XIAO D7 */
@@ -97,7 +108,9 @@ static volatile uint8_t  s_ch = DEFAULT_CH;
 static volatile uint32_t s_frames, s_drops, s_acks_win, s_frames_win;
 static volatile bool     s_ed_done;
 static volatile int8_t   s_ed_val;
-static volatile bool     s_busy;     /* durante survey */
+static volatile bool     s_busy;     /* durante survey/ED */
+static volatile bool     s_scanning; /* durante SCAN: so beacons */
+static volatile uint32_t s_air_win;  /* us de ar no ultimo segundo */
 static bool s_echo;
 static uint8_t s_mac_seq = 0x5a;
 
@@ -171,10 +184,16 @@ static void out_uart(const char *s, int n)
 /* dest: 1 = cabo/USB, 2 = ESP-NOW, 3 = os dois */
 static void voutf(int dest, const char *fmt, va_list ap)
 {
-    char line[192];
-    int n = vsnprintf(line, sizeof(line) - 2, fmt, ap);
+    char line[200];
+    int n = vsnprintf(line, sizeof(line) - 5, fmt, ap);
     if (n < 0) return;
-    if (n > (int)sizeof(line) - 2) n = sizeof(line) - 2;
+    if (n > (int)sizeof(line) - 5) n = sizeof(line) - 5;
+    uint8_t ck = 0;
+    for (int i = 0; i < n; i++) ck ^= (uint8_t)line[i];
+    static const char hx[] = "0123456789ABCDEF";
+    line[n++] = '*';
+    line[n++] = hx[ck >> 4];
+    line[n++] = hx[ck & 15];
     line[n++] = '\n';
     if (dest & 1) out_uart(line, n);
     if (dest & 2) enow_push(line, n);
@@ -207,12 +226,28 @@ typedef struct {
     uint8_t  lqi;
     uint8_t  flags;
     uint64_t ieee;
+    uint32_t bytes;
 } agg_t;
 static agg_t s_agg[AGG_MAX];
 static int s_nagg;
 static uint32_t s_agg_over;
 
-static void agg_add(uint16_t src, uint16_t pan, int rssi, int lqi, uint8_t flag, uint64_t ieee)
+/* quadros de dados por origem NWK (quem gera o trafego, mesmo repetido por routers) */
+#define ORG_MAX 112
+typedef struct { uint16_t src, pan; uint16_t n; } org_t;
+static org_t s_org[ORG_MAX];
+static int s_norg;
+
+static void org_add(uint16_t src, uint16_t pan)
+{
+    if (!s_enow_on || src == 0xffff) return;
+    for (int i = 0; i < s_norg; i++)
+        if (s_org[i].src == src && s_org[i].pan == pan) { if (s_org[i].n < 0xffff) s_org[i].n++; return; }
+    if (s_norg >= ORG_MAX) return;
+    s_org[s_norg++] = (org_t){src, pan, 1};
+}
+
+static void agg_add(uint16_t src, uint16_t pan, int rssi, int lqi, uint8_t flag, uint64_t ieee, int len)
 {
     if (!s_enow_on) return;
     if (src == 0xffff || src == 0xfffe) return;
@@ -232,6 +267,7 @@ static void agg_add(uint16_t src, uint16_t pan, int rssi, int lqi, uint8_t flag,
     if (rssi > a->rmax) a->rmax = rssi;
     a->lqi = lqi;
     a->flags |= flag;
+    a->bytes += len;
     if (ieee) a->ieee = ieee;
 }
 
@@ -239,10 +275,34 @@ static void agg_flush(void)
 {
     for (int i = 0; i < s_nagg; i++) {
         agg_t *a = &s_agg[i];
-        outf_enow("R,%u,%04x,%04x,%u,%d,%d,%u,%x,%" PRIx64, s_ch, a->src, a->pan, a->n,
-                  (int)(a->rsum / (int32_t)a->n), a->rmax, a->lqi, a->flags, a->ieee);
+        outf_enow("R,%u,%04x,%04x,%u,%d,%d,%u,%x,%" PRIx64 ",%" PRIu32, s_ch, a->src, a->pan, a->n,
+                  (int)(a->rsum / (int32_t)a->n), a->rmax, a->lqi, a->flags, a->ieee, a->bytes);
     }
     s_nagg = 0;
+    for (int i = 0; i < s_norg; i++)
+        outf_enow("O,%u,%04x,%04x,%u", s_ch, s_org[i].src, s_org[i].pan, s_org[i].n);
+    s_norg = 0;
+}
+
+/* ------------------------------------------------------------ SCAN */
+#define SCAN_MAX 16
+typedef struct { uint8_t ch; uint16_t pan; uint64_t ext; uint16_t n; int8_t rmax; } scan_t;
+static scan_t s_scan[SCAN_MAX];
+static int s_nscan;
+
+static void scan_add(uint8_t ch, uint16_t pan, uint64_t ext, int rssi)
+{
+    for (int i = 0; i < s_nscan; i++) {
+        scan_t *e = &s_scan[i];
+        if (e->ch == ch && e->pan == pan) {
+            e->n++;
+            if (rssi > e->rmax) e->rmax = rssi;
+            if (ext) e->ext = ext;
+            return;
+        }
+    }
+    if (s_nscan >= SCAN_MAX) return;
+    s_scan[s_nscan++] = (scan_t){ch, pan, ext, 1, (int8_t)rssi};
 }
 
 /* ------------------------------------------------- callbacks do radio */
@@ -289,6 +349,8 @@ static void process_frame(const rx_item_t *it)
     const uint8_t *p = it->buf;
     int n = it->len - 2;            /* sem FCS */
     if (n < 3) return;
+    /* tempo de ar: preambulo+SFD+PHR (6 bytes) + PSDU, 32 us por byte a 250 kbit/s */
+    s_air_win += (it->len + 6) * 32;
     s_frames++;
     s_frames_win++;
     s_last_frame = esp_timer_get_time();
@@ -301,6 +363,7 @@ static void process_frame(const rx_item_t *it)
     int i = 3;
 
     if (ftype == 2) { s_acks_win++; return; }   /* ACK: sem enderecos */
+    if (s_scanning && ftype != 0) return;
 
     int dpan = -1, span = -1;
     int dst = -1, src = -1;
@@ -335,22 +398,23 @@ static void process_frame(const rx_item_t *it)
         uint8_t b2 = p[i + 2];
         uint64_t ext = 0;
         if (proto == 0 && i + 11 <= n) ext = rd64(p + i + 3);
-        outf_frame("B,%u,%d,%u,%04x,%04x,%d,%d,%d,%016" PRIx64,
+        if (s_scanning) { scan_add(it->ch, pan & 0xffff, ext, it->rssi); return; }
+        outf_frame("B,%u,%d,%u,%04x,%04x,%d,%d,%d,%016" PRIx64 ",%u",
                    it->ch, it->rssi, it->lqi, pan & 0xffff, src & 0xffff,
-                   (b2 >> 2) & 1, (b2 >> 3) & 0xf, (b2 >> 7) & 1, ext);
-        if (src >= 0) agg_add(src, pan & 0xffff, it->rssi, it->lqi, 1, 0);
+                   (b2 >> 2) & 1, (b2 >> 3) & 0xf, (b2 >> 7) & 1, ext, it->len);
+        if (src >= 0) agg_add(src, pan & 0xffff, it->rssi, it->lqi, 1, 0, it->len);
         return;
     }
 
     if (ftype == 3) {                           /* comando MAC */
         uint8_t cmd = (i < n) ? p[i] : 0xff;
         if (src < 0 && sm == 3) {
-            outf_frame("C,%u,%d,%u,%04x,x%016" PRIx64 ",%04x,%02x",
-                       it->ch, it->rssi, it->lqi, pan & 0xffff, srcx, dst & 0xffff, cmd);
+            outf_frame("C,%u,%d,%u,%04x,x%016" PRIx64 ",%04x,%02x,%u",
+                       it->ch, it->rssi, it->lqi, pan & 0xffff, srcx, dst & 0xffff, cmd, it->len);
         } else {
-            outf_frame("C,%u,%d,%u,%04x,%04x,%04x,%02x",
-                       it->ch, it->rssi, it->lqi, pan & 0xffff, src & 0xffff, dst & 0xffff, cmd);
-            if (src >= 0) agg_add(src, pan & 0xffff, it->rssi, it->lqi, 4, 0);
+            outf_frame("C,%u,%d,%u,%04x,%04x,%04x,%02x,%u",
+                       it->ch, it->rssi, it->lqi, pan & 0xffff, src & 0xffff, dst & 0xffff, cmd, it->len);
+            if (src >= 0) agg_add(src, pan & 0xffff, it->rssi, it->lqi, 4, 0, it->len);
         }
         return;
     }
@@ -386,10 +450,11 @@ static void process_frame(const rx_item_t *it)
             }
         }
     }
-    outf_frame("D,%u,%d,%u,%04x,%04x,%04x,%04x,%04x,%d,%d,%016" PRIx64,
+    outf_frame("D,%u,%d,%u,%04x,%04x,%04x,%04x,%04x,%d,%d,%016" PRIx64 ",%u",
                it->ch, it->rssi, it->lqi, pan & 0xffff, src & 0xffff, dst & 0xffff,
-               nwksrc & 0xffff, nwkdst & 0xffff, radius, nft, ieee);
-    if (src >= 0) agg_add(src, pan & 0xffff, it->rssi, it->lqi, 2, nwksrc == src ? ieee : 0);
+               nwksrc & 0xffff, nwkdst & 0xffff, radius, nft, ieee, it->len);
+    if (src >= 0) agg_add(src, pan & 0xffff, it->rssi, it->lqi, 2, nwksrc == src ? ieee : 0, it->len);
+    if (nwksrc >= 0 && nft == 0) org_add(nwksrc, pan & 0xffff);
 }
 
 /* ---------------------------------------------------- acoes de radio */
@@ -413,6 +478,56 @@ static void do_survey(void)
     radio_listen(s_ch);
     outf("S,end");
     s_busy = false;
+}
+
+static int cmp_i8(const void *a, const void *b) { return *(const int8_t *)a - *(const int8_t *)b; }
+
+/* energia no canal atual: n amostras de ~4 ms. Pausa a escuta por ~n*5 ms */
+static void do_ed(int n)
+{
+    if (n < 4) n = 4;
+    if (n > 100) n = 100;
+    int8_t v[100];
+    int k = 0, sum = 0, busy = 0;
+    s_busy = true;
+    for (int r = 0; r < n; r++) {
+        s_ed_done = false;
+        esp_ieee802154_energy_detect(250);
+        int64_t t0 = esp_timer_get_time();
+        while (!s_ed_done && esp_timer_get_time() - t0 < 30000) vTaskDelay(1);
+        if (s_ed_done) {
+            v[k++] = s_ed_val;
+            sum += s_ed_val;
+            if (s_ed_val >= -82) busy++;
+        }
+    }
+    radio_listen(s_ch);
+    s_busy = false;
+    if (!k) { outf("I,%u,0,,,,,", s_ch); return; }
+    qsort(v, k, 1, cmp_i8);
+    outf("I,%u,%d,%d,%d,%d,%d,%d", s_ch, k, sum / k, v[k / 2], v[(k * 9) / 10], v[k - 1], busy * 100 / k);
+}
+
+static void send_beacon_request(void);
+/* procura redes: beacon request em cada canal e escuta 300 ms */
+static void do_scan(void)
+{
+    outf("S,scan_begin");
+    s_nscan = 0;
+    s_scanning = true;
+    for (int ch = 11; ch <= 26; ch++) {
+        radio_listen(ch);
+        vTaskDelay(pdMS_TO_TICKS(5));
+        send_beacon_request();
+        vTaskDelay(pdMS_TO_TICKS(300));
+    }
+    vTaskDelay(pdMS_TO_TICKS(50));      /* rx_task termina a fila */
+    s_scanning = false;
+    radio_listen(s_ch);
+    for (int i = 0; i < s_nscan; i++)
+        outf("P,%u,%04x,%016" PRIx64 ",%u,%d", s_scan[i].ch, s_scan[i].pan, s_scan[i].ext,
+             s_scan[i].n, s_scan[i].rmax);
+    outf("S,scan_end");
 }
 
 static void send_beacon_request(void)
@@ -581,7 +696,7 @@ static void led_task(void *arg)
         int64_t ms = now / 1000;
         bool on;
         if (!s_led_en) on = false;
-        else if (s_busy) on = (ms % 100) < 50;
+        else if (s_busy || s_scanning) on = (ms % 100) < 50;
         else if (s_enow_err) on = led_blinks(ms, 5);
         else if (now - s_last_frame > 5000000) on = (ms % 2000) < 1000;
         else if (now - s_last_uart_cmd < 10000000) on = now - s_last_frame > 15000;
@@ -594,6 +709,13 @@ static void led_task(void *arg)
 /* ----------------------------------------------------------- comandos */
 static void handle_cmd(char *line)
 {
+    char *star = strrchr(line, '*');
+    if (star && strlen(star) == 3 && isxdigit((unsigned char)star[1]) && isxdigit((unsigned char)star[2])) {
+        uint8_t ck = 0;
+        for (char *c = line; c < star; c++) ck ^= (uint8_t)*c;
+        if (ck != (uint8_t)strtoul(star + 1, NULL, 16)) { outf("ERR,ck"); return; }
+        *star = 0;
+    }
     for (char *c = line; *c; c++) *c = toupper((unsigned char)*c);
     if (!strncmp(line, "CH ", 3)) {
         int ch = atoi(line + 3);
@@ -603,6 +725,10 @@ static void handle_cmd(char *line)
         outf("OK,CH %d", ch);
     } else if (!strcmp(line, "SURVEY")) {
         do_survey();
+    } else if (!strcmp(line, "SCAN")) {
+        do_scan();
+    } else if (!strcmp(line, "ED") || !strncmp(line, "ED ", 3)) {
+        do_ed(line[2] ? atoi(line + 3) : 40);
     } else if (!strcmp(line, "BEACON")) {
         send_beacon_request();
         outf("OK,BEACON");
@@ -685,8 +811,9 @@ static void rx_task(void *arg)
         if (now - last_hb >= 1000000) {
             last_hb = now;
             agg_flush();
-            outf("H," FW_VER ",%u,%" PRIu32 ",%" PRIu32 ",%" PRIu32 ",%" PRIu32 ",%u",
-                 s_ch, s_frames, s_drops, s_acks_win, s_frames_win, s_wch);
+            outf("H," FW_VER ",%u,%" PRIu32 ",%" PRIu32 ",%" PRIu32 ",%" PRIu32 ",%u,%" PRIu32,
+                 s_ch, s_frames, s_drops, s_acks_win, s_frames_win, s_wch, s_air_win);
+            s_air_win = 0;
             outf("N,%s,%" PRIu32 ",%" PRIu32 ",%" PRIu32 ",%u,%u,%u", s_enow_state,
                  s_enow_tx, s_enow_txerr, s_enow_rx, s_wch, s_win_int, s_win_len);
             s_acks_win = 0;

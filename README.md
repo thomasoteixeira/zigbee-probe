@@ -1,4 +1,4 @@
-# TH Zigbee Field Analyzer — v0.3
+# TH Zigbee Field Analyzer — v0.4
 
 Diagnóstico da rede Zigbee de Araruama com **Cardputer ADV + Seeed XIAO ESP32-C6**.
 
@@ -66,15 +66,28 @@ O comando `LED 0` apaga o LED.
 
 **Cardputer:** copie `zigbee-field-cardputer.bin` para `/firmwares` no SD e instale pelo Launcher.
 
-**SD:** copie a pasta `zigbee/` (com `devices.csv` e `config.txt`) para a raiz do cartão.
+**SD:** copie a pasta `zigbee/` (`devices.csv`, `config.txt`, `points.txt`) para a raiz do cartão.
+
+No boot, o Cardputer acha o canal sozinho: manda beacon request de 11 a 26 e fica com a rede do `pan=` do `config.txt` (ou com a que mais respondeu). Uma linha `channel=25` no `config.txt` desliga a detecção. Na tela LINK, `s` procura de novo.
 
 ## Uso
 
-- **LIVE**: quem está sendo ouvido, ordenado por RSSI. `R` = router, `E` = end device, `C` = coordenador. Topo direito: tráfego Wi-Fi no canal que sobrepõe o Zigbee.
-- **WALK**: digite o nome do ponto → ENTER → fique parado 30 s. O Cardputer manda 4 beacon requests (todo router ao alcance responde), mede Wi-Fi e dá a nota do ponto.
+- **LIVE**: quem está sendo ouvido, ordenado por RSSI. `R` = router, `E` = end device, `C` = coordenador. `ar` = % do tempo em que o canal Zigbee está ocupado. Topo direito: tráfego Wi-Fi no canal que sobrepõe o Zigbee.
+- **WALK**: escolha o ponto na lista (`;` e `.` sobem e descem; digitar filtra; um nome novo aparece como `+ nome`) → ENTER → fique parado 30 s. Mede:
+  - **nota de cobertura** (routers ouvidos, abaixo);
+  - **interferência** 0–100: o pior entre a energia no canal Zigbee (o C6 mede 4× durante o ponto) e o Wi-Fi sobreposto. Abaixo de 25 é baixa, 25–49 média, 50 ou mais ALTA;
+  - **quem gera o tráfego**: quadros por origem (o dispositivo que criou a mensagem, mesmo que um router repita) e % do total. Os mmWave aparecem em laranja. `/` troca de página.
+  - Depois do resultado dá para **digitar uma nota** (ex.: "porta aberta", "chuva"). ENTER salva e vai para o próximo ponto.
+- **PONTOS**: cada ponto com a nota **antes** (baseline) e **depois**, e a diferença. Embaixo, interferência e % dos mmWave antes → depois. `b` duas vezes troca a fase (BASELINE ↔ DEPOIS; fica gravada no SD). ENTER mede o ponto selecionado.
 - **SURVEY**: energia nos canais Zigbee 11–26 (C6) + APs Wi-Fi por canal (S3, varredura passiva).
-- **LINK**: estado do link (canal, pacotes perdidos, comandos confirmados) e teste A/B.
+- **LINK**: estado do link (canal, pacotes perdidos, comandos confirmados, linhas com checksum errado) e teste A/B.
 - `b` beacon manual, `l` log bruto, `r` zera a lista, `w` monitor Wi-Fi, `TAB` troca de tela.
+
+### Roteiro sugerido
+
+1. Fase **BASELINE**: percorra todos os pontos do `points.txt`. Dá para repetir um ponto; vale a última medição.
+2. Mude algo (ex.: reduzir os reports dos mmWave no Z2M, ou instalar um router).
+3. Fase **DEPOIS** (`b` 2× na tela PONTOS): percorra os mesmos pontos e veja a diferença na tela PONTOS.
 
 ### Nota do ponto (0–100)
 
@@ -86,24 +99,31 @@ Para escolher onde instalar um router novo: o ponto bom é **antes** do buraco, 
 
 ## Arquivos gerados no SD (`/zigbee`)
 
-- `walk_summary.csv`: uma linha por ponto (nota, routers, melhor link, coordenador, Wi-Fi).
-- `walk_detail.csv`: cada dispositivo ouvido em cada ponto (mediana, máximo, amostras).
+- `walk_summary.csv`: uma linha por ponto: fase, transporte, nota, routers, melhor link, coordenador, quadros/s, % de ar, % do tráfego gerado pelos mmWave, energia no canal (mediana, máximo, % ocupado), Wi-Fi e interferência. Se o arquivo for da v0.3 (outro cabeçalho), ele vira `walk_summary_old1.csv`.
+- `walk_detail.csv`: cada dispositivo em cada ponto: RSSI (mediana, máximo, amostras), quadros e bytes transmitidos, quadros originados, se é mmWave.
+- `notes.csv`: notas digitadas.
+- `phase.txt`, `last_session.txt`: fase atual e número da última sessão.
 - `survey.csv`: energia por canal + APs Wi-Fi sobrepostos.
 - `raw_<sessão>.csv`: log bruto do C6 (opcional, tecla `l`).
 - `ab_test.csv`: resultados do teste A/B.
 
 ## Protocolo C6 → Cardputer (texto; cabo 460800 8N1 ou ESP-NOW)
 
+Toda linha termina em `*XX` (XOR dos caracteres antes do `*`, em hex). Linha com checksum errado é descartada e contada na tela LINK. Os comandos do Cardputer também vão com `*XX`.
+
 ```
-H,ver,ch,frames,drops,acks_1s,frames_1s,wch
+H,ver,ch,frames,drops,acks_1s,frames_1s,wch,air_us
 N,estado,tx,txerr,rx,wch,intervalo,janela
-D,ch,rssi,lqi,pan,macsrc,macdst,nwksrc,nwkdst,radius,nft,ieee   (só cabo)
-C,ch,rssi,lqi,pan,macsrc,macdst,cmd                              (só cabo)
-B,ch,rssi,lqi,pan,src,rcap,depth,edcap,extpan                    (só cabo)
-R,ch,src,pan,n,rssi_med,rssi_max,lqi,flags,ieee                  (só ESP-NOW, 1×/s)
+D,ch,rssi,lqi,pan,macsrc,macdst,nwksrc,nwkdst,radius,nft,ieee,len   (só cabo)
+C,ch,rssi,lqi,pan,macsrc,macdst,cmd,len                              (só cabo)
+B,ch,rssi,lqi,pan,src,rcap,depth,edcap,extpan,len                    (só cabo)
+R,ch,src,pan,n,rssi_med,rssi_max,lqi,flags,ieee,bytes                (só ESP-NOW, 1×/s, por transmissor)
+O,ch,nwksrc,pan,n                                                    (só ESP-NOW, 1×/s, por origem)
 E,ch,avg,max
-S,begin|end
+I,ch,n,avg,p50,p90,max,busy%
+P,ch,pan,extpan,n,rssi_max
+S,begin|end|scan_begin|scan_end
 ```
-Comandos: `CH n`, `SURVEY`, `BEACON`, `ANT INT|EXT`, `ECHO 0|1`, `ENOW ON|OFF`, `ENOW WIN i j`, `WCH n`, `LED 0|1`, `KA`, `PING`.
+Comandos: `CH n`, `SURVEY`, `SCAN`, `ED [n]`, `BEACON`, `ANT INT|EXT`, `ECHO 0|1`, `ENOW ON|OFF`, `ENOW WIN i j`, `WCH n`, `LED 0|1`, `KA`, `PING`.
 
 Pacotes ESP-NOW `ZF2`: `L`+seq16+linhas (C6→Cardputer), `C`+seq8+comando, `A`+seq8 (confirmação).

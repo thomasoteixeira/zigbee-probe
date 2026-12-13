@@ -1,0 +1,33 @@
+# Pontos fixos do walk (um por linha, sem virgula, ate 30 caracteres).
+# Meca sempre os mesmos pontos, no mesmo lugar e altura: assim o "antes x depois" compara igual com igual.
+# --- comodos
+Escritorio
+Suite Master
+Suite Master Varanda
+Suite Master Banheiro
+Suite Master Cama Esq
+Suite Superior
+Mezanino
+Mezanino Escada Superior
+Mezanino Banheiro Sup Tomada
+Suite Lagoa
+Suite Lagoa Banheiro
+Suite Lagoa Cama Dir
+Suite Pomar
+Corredor Terreo Principal
+Corredor Terreo Fundo
+Sala
+Lavabo
+Cozinha
+Lavanderia
+Area Gourmet
+Casa de Maquinas
+Coordenador (Sonoff)
+# --- sensores mudos / problematicos
+Cozinha Temperatura
+Lavanderia Temperatura
+Lavanderia Porta
+Gourmet Temperatura
+Gourmet Porta Fundos Esq
+Gourmet Porta Fundos Dir
+Suite Pomar Temperatura

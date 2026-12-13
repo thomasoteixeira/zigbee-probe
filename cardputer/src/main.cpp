@@ -2,7 +2,9 @@
 //
 // Telas (TAB alterna):
 //   LIVE   quem o Cardputer esta ouvindo agora, ordenado por RSSI
-//   WALK   digite o nome do local, ENTER captura 30 s e da a nota do ponto
+//   WALK   escolhe o ponto (points.txt) ou digita um nome, ENTER mede 30 s:
+//          nota, interferencia e quem gera o trafego (mmWave marcados)
+//   PONTOS antes (baseline) x depois por ponto; b troca a fase
 //   SURVEY energia por canal Zigbee (C6) + redes Wi-Fi por canal (S3)
 //   LINK   estado do link com o C6 (cabo/ESP-NOW) e teste A/B cabo x ESP-NOW
 //
@@ -11,11 +13,14 @@
 //
 // Arquivos no SD (/zigbee):
 //   devices.csv        mapa ieee/nwk -> nome (gerado do Zigbee2MQTT)
-//   config.txt         channel=25 / pan=238b
+//   config.txt         pan=238b (channel= opcional: sem ele o canal e detectado)
+//   points.txt         pontos fixos do walk, um por linha
+//   phase.txt          fase atual: baseline ou depois
 //   walk_summary.csv   uma linha por ponto medido
 //   walk_detail.csv    cada dispositivo ouvido em cada ponto
 //   raw_<sessao>.csv   log bruto (opcional)
 //   ab_test.csv        resultado do teste A/B
+//   notes.csv          notas digitadas depois de cada ponto
 
 #include <M5Cardputer.h>
 #include <SD.h>
@@ -28,11 +33,13 @@
 #include <esp_wifi.h>
 #include "freertos/stream_buffer.h"
 
-#define APP_VER "0.3.0"
+#define APP_VER "0.4.0"
 
 // ---------------------------------------------------------------- config
 static uint8_t  g_channel = 25;
 static uint16_t g_pan = 0x238b;
+static bool     g_chAuto = true;     // sem channel= no config.txt: SCAN no boot
+static bool     g_panSet = false;
 static int      g_rotation = -1;  // -1 = automatico
 static const uint32_t LINK_BAUD = 460800;
 static const uint32_t WALK_MS = 30000;
@@ -116,6 +123,8 @@ struct Heard {
   bool     beacon;     // respondeu beacon (e router com certeza)
   int8_t   w[WS];      // amostras durante o walk
   uint8_t  wn;
+  uint32_t wTx, wTxB;  // walk: quadros/bytes transmitidos por ele (MAC src)
+  uint32_t wOrg;       // walk: quadros de dados originados por ele (NWK src)
 };
 static Heard g_h[MAXH];
 static int g_nh = 0;
@@ -151,6 +160,9 @@ static const char *heardLabel(const Heard &h, char *buf) {
   sprintf(buf, "desconhecido %04x", h.a);
   return buf;
 }
+static bool isMmw(const Heard &h) {
+  return h.reg >= 0 && strstr(g_reg[h.reg].label, "mmW") != nullptr;
+}
 static bool isRouterish(const Heard &h) {
   char t = heardType(h);
   return t == 'R' || t == 'C';
@@ -169,6 +181,17 @@ static void addSample(uint16_t a, int rssi, int lqi, int n = 1) {
   h->last = millis();
   h->cnt += n;
   if (g_walking && h->wn < WS) h->w[h->wn++] = rssi;
+}
+// airtime durante o walk
+static void addTx(uint16_t a, int frames, int bytes) {
+  if (!g_walking || a == 0xffff || a == 0xfffe) return;
+  Heard *h = heard(a);
+  if (h) { h->wTx += frames; h->wTxB += bytes; }
+}
+static void addOrg(uint16_t a, int frames) {
+  if (!g_walking || a == 0xffff || a == 0xfffe) return;
+  Heard *h = heard(a);
+  if (h) h->wOrg += frames;
 }
 
 // ------------------------------------------------- monitor Wi-Fi (S3)
@@ -259,8 +282,11 @@ static void loadConfig() {
   while (f.available()) {
     String l = f.readStringUntil('\n');
     l.trim();
-    if (l.startsWith("channel=")) g_channel = l.substring(8).toInt();
-    else if (l.startsWith("pan=")) g_pan = strtoul(l.substring(4).c_str(), nullptr, 16);
+    if (l.startsWith("#")) continue;
+    if (l.startsWith("channel=")) {
+      int c = l.substring(8).toInt();
+      if (c >= 11 && c <= 26) { g_channel = c; g_chAuto = false; }
+    } else if (l.startsWith("pan=")) { g_pan = strtoul(l.substring(4).c_str(), nullptr, 16); g_panSet = true; }
     else if (l.startsWith("rotation=")) g_rotation = l.substring(9).toInt();
   }
   f.close();
@@ -301,10 +327,64 @@ static void loadSession() {
     }
     f.close();
   }
+  File t = SD.open("/zigbee/last_session.txt");
+  if (t) { uint32_t v = t.readStringUntil('\n').toInt(); if (v > mx) mx = v; t.close(); }
   g_session = mx + 1;
+  t = SD.open("/zigbee/last_session.txt", FILE_WRITE);
+  if (t) { t.println(g_session); t.close(); }
+}
+
+// pontos fixos do walk
+static std::vector<String> g_points;
+static void loadPoints() {
+  File f = SD.open("/zigbee/points.txt");
+  if (!f) return;
+  while (f.available() && g_points.size() < 80) {
+    String l = f.readStringUntil('\n');
+    l.trim();
+    l.replace(",", " ");
+    if (!l.length() || l.startsWith("#")) continue;
+    if (l.length() > 30) l = l.substring(0, 30);
+    g_points.push_back(l);
+  }
+  f.close();
+}
+
+// fase das medicoes: baseline (antes) ou depois; fica gravada no SD
+static bool g_baseline = true;
+static void loadPhase() {
+  File f = SD.open("/zigbee/phase.txt");
+  if (!f) return;
+  String l = f.readStringUntil('\n');
+  l.trim();
+  g_baseline = l != "depois";
+  f.close();
+}
+static void savePhase() {
+  File f = SD.open("/zigbee/phase.txt", FILE_WRITE);
+  if (f) { f.println(g_baseline ? "baseline" : "depois"); f.close(); }
+}
+
+// arquivo com cabecalho de versao antiga: renomeia para <nome>_old<n>.csv
+static std::vector<String> g_hdrChecked;
+static void checkHeader(const char *path, const char *header) {
+  for (auto &c : g_hdrChecked) if (c == path) return;
+  g_hdrChecked.push_back(path);
+  File f = SD.open(path);
+  if (!f) return;
+  String h = f.readStringUntil('\n');
+  f.close();
+  h.trim();
+  if (h == header) return;
+  String base = String(path).substring(0, strlen(path) - 4);
+  for (int i = 1; i < 100; i++) {
+    String np = base + "_old" + i + ".csv";
+    if (!SD.exists(np)) { SD.rename(path, np); return; }
+  }
 }
 
 static void appendLine(const char *path, const char *header, const String &line) {
+  if (header) checkHeader(path, header);
   bool exists = SD.exists(path);
   File f = SD.open(path, FILE_APPEND);
   if (!f) return;
@@ -378,13 +458,23 @@ static uint32_t g_cmdT0 = 0, g_cmdTx = 0;
 static uint32_t g_cmdOk = 0, g_cmdFail = 0, g_cmdRtt = 0;
 static bool g_wchDone = false;
 
+// "*XX" no fim: XOR dos caracteres, igual ao que o C6 manda
+static String withCk(const char *cmd) {
+  uint8_t ck = 0;
+  for (const char *c = cmd; *c; c++) ck ^= (uint8_t)*c;
+  char t[4];
+  snprintf(t, sizeof(t), "*%02X", ck);
+  return String(cmd) + t;
+}
+
 static void enowSendCur() {
   uint8_t b[64];
   memcpy(b, ENOW_MAGIC, 3);
   b[3] = 'C';
   b[4] = g_cmdSeq;
-  size_t n = std::min<size_t>(g_cmdCur.length(), sizeof(b) - 5);
-  memcpy(b + 5, g_cmdCur.c_str(), n);
+  String c = withCk(g_cmdCur.c_str());
+  size_t n = std::min<size_t>(c.length(), sizeof(b) - 5);
+  memcpy(b + 5, c.c_str(), n);
   esp_now_send(ENOW_BCAST, b, 5 + n);
 }
 
@@ -429,7 +519,7 @@ static void linkSend(const char *cmd) {
     enowCmdTick();
     return;
   }
-  Link.print(cmd);
+  Link.print(withCk(cmd));
   Link.print('\n');
 }
 
@@ -519,9 +609,11 @@ static void findProbe() {
       }
     }
   }
-  char cmd[12];
-  snprintf(cmd, sizeof(cmd), "CH %d", g_channel);
-  linkSend(cmd);
+  if (!g_chAuto) {
+    char cmd[12];
+    snprintf(cmd, sizeof(cmd), "CH %d", g_channel);
+    linkSend(cmd);
+  }
   beep(2600, 80);
 }
 
@@ -535,7 +627,29 @@ static int splitCsv(char *s, char **f, int maxf) {
 }
 
 static void abOnHeartbeat(uint32_t fps);
+static void walkOnHeartbeat(uint32_t fps, uint32_t airUs);
+static void walkOnEd(int p50, int mx, int busy);
+struct ScanNet { int ch; uint16_t pan; uint64_t ext; int n, rssi; };
+static std::vector<ScanNet> g_scanNets;
+static bool g_scanBusy = false;
+static uint32_t g_airUs = 0;
+static int g_edLastP50 = -128, g_edLastBusy = -1;
+static uint32_t g_ckBad = 0;
+
+// confere e remove o "*XX" do fim; linha sem checksum (firmware antigo) passa
+static bool checkCk(char *line) {
+  char *st = strrchr(line, '*');
+  if (!st) return true;
+  if (strlen(st) != 3) return false;
+  uint8_t ck = 0;
+  for (char *c = line; c < st; c++) ck ^= (uint8_t)*c;
+  if (ck != (uint8_t)strtoul(st + 1, nullptr, 16)) return false;
+  *st = 0;
+  return true;
+}
+
 static void handleLine(char *line) {
+  if (!checkCk(line)) { g_ckBad++; return; }
   if (g_rawLog && g_rawFile) {
     g_rawFile.print(millis());
     g_rawFile.print(',');
@@ -550,9 +664,11 @@ static void handleLine(char *line) {
     g_aps = atoi(f[5]);
     g_fps = atoi(f[6]);
     if (n >= 8) g_c6Wch = atoi(f[7]);
+    g_airUs = n >= 9 ? strtoul(f[8], nullptr, 10) : 0;
     g_framesTotal += g_fps;
     g_lastHb = millis();
     abOnHeartbeat(g_fps);
+    walkOnHeartbeat(g_fps, g_airUs);
   } else if (t == 'N' && n >= 5) {
     g_nState = f[1];
     g_nTx = strtoul(f[2], nullptr, 10);
@@ -566,6 +682,7 @@ static void handleLine(char *line) {
     int fl = strtoul(f[8], nullptr, 16);
     if (pan != g_pan && !((fl & 4) && pan == 0xffff)) return;
     addSample(src, atoi(f[5]), atoi(f[7]), cnt > 0 ? cnt : 1);
+    if (n >= 11) addTx(src, cnt, atoi(f[10]));
     Heard *h = heard(src);
     if (!h) return;
     if (fl & 1) h->beacon = true;
@@ -574,6 +691,19 @@ static void handleLine(char *line) {
       int r = regByIeee(ieee);
       if (r >= 0) h->reg = r;
     }
+  } else if (t == 'O' && n >= 5) {
+    // quadros de dados por origem NWK (modo ESP-NOW)
+    if (strtoul(f[3], nullptr, 16) != g_pan) return;
+    addOrg(strtoul(f[2], nullptr, 16), atoi(f[4]));
+  } else if (t == 'I' && n >= 8) {
+    if (atoi(f[2]) <= 0) return;
+    g_edLastP50 = atoi(f[4]);
+    g_edLastBusy = atoi(f[7]);
+    walkOnEd(g_edLastP50, atoi(f[6]), g_edLastBusy);
+  } else if (t == 'P' && n >= 6) {
+    ScanNet sn = {atoi(f[1]), (uint16_t)strtoul(f[2], nullptr, 16), strtoull(f[3], nullptr, 16),
+                  atoi(f[4]), atoi(f[5])};
+    if (g_scanNets.size() < 16) g_scanNets.push_back(sn);
   } else if (t == 'D' && n >= 12) {
     uint16_t pan = strtoul(f[4], nullptr, 16);
     if (pan != g_pan) return;
@@ -582,6 +712,8 @@ static void handleLine(char *line) {
     uint16_t ns = strtoul(f[7], nullptr, 16);
     uint64_t ieee = strtoull(f[11], nullptr, 16);
     addSample(ms, rssi, lqi);
+    if (n >= 13) addTx(ms, 1, atoi(f[12]));
+    if (f[10][0] == '0' && f[10][1] == 0) addOrg(ns, 1);   // nft 0 = dados
     if (ieee && ms == ns) {
       Heard *h = heard(ms);
       if (h && h->reg < 0) {
@@ -594,11 +726,13 @@ static void handleLine(char *line) {
     uint16_t pan = strtoul(f[4], nullptr, 16);
     if (pan != g_pan && pan != 0xffff) return;
     addSample(strtoul(f[5], nullptr, 16), atoi(f[2]), atoi(f[3]));
+    if (n >= 9) addTx(strtoul(f[5], nullptr, 16), 1, atoi(f[8]));
   } else if (t == 'B' && n >= 10) {
     uint16_t pan = strtoul(f[4], nullptr, 16);
     if (pan != g_pan) return;
     uint16_t src = strtoul(f[5], nullptr, 16);
     addSample(src, atoi(f[2]), atoi(f[3]));
+    if (n >= 11) addTx(src, 1, atoi(f[10]));
     Heard *h = heard(src);
     if (h) h->beacon = true;
   } else if (t == 'E' && n >= 4) {
@@ -611,6 +745,8 @@ static void handleLine(char *line) {
     if (!strcmp(f[1], "end")) {
       g_surveyBusy = false;
       g_surveyHave = true;
+    } else if (!strcmp(f[1], "scan_end")) {
+      g_scanBusy = false;
     }
   }
 }
@@ -657,7 +793,7 @@ static uint16_t rssiColor(int r) {
   return TFT_RED;
 }
 
-enum Screen { SCR_LIVE, SCR_WALK, SCR_SURVEY, SCR_LINK, SCR_N };
+enum Screen { SCR_LIVE, SCR_WALK, SCR_PONTOS, SCR_SURVEY, SCR_LINK, SCR_N };
 static Screen g_scr = SCR_LIVE;
 
 static void drawHeader(const char *title) {
@@ -712,7 +848,7 @@ static void drawLive() {
   });
   canvas.setTextColor(TFT_LIGHTGREY);
   canvas.setCursor(3, 15);
-  canvas.printf("ouvidos: %d  routers: %d", (int)idx.size(), routers);
+  canvas.printf("ouv %d rt %d ar %lu%%", (int)idx.size(), routers, (unsigned long)(g_airUs / 10000));
   canvas.setCursor(140, 15);
   if (g_wifiMonOn) {
     canvas.setTextColor(g_wifiPps > 300 ? TFT_ORANGE : TFT_MAGENTA);
@@ -744,11 +880,21 @@ static void drawLive() {
 }
 
 // ---------------------------------------------------------------- walk
+// Ponto fixo (points.txt) ou nome digitado. 30 s parado medindo:
+//  - nota de cobertura (routers ouvidos, igual a v0.3)
+//  - airtime: quem transmite no ar (MAC) e quem gera o trafego (origem NWK);
+//    os sensores mmWave (label com "mmW") sao marcados
+//  - interferencia: energia no canal (ED pelo C6) + Wi-Fi sobreposto (S3)
 enum WalkState { W_INPUT, W_CAPTURE, W_RESULT };
 static WalkState g_ws = W_INPUT;
 static String g_loc = "";
+static int g_sel = 0;
+static String g_note = "";
+static int g_resPage = 0;
 static uint32_t g_wStart = 0, g_wFrames0 = 0;
-static int g_beaconsSent = 0;
+static int g_beaconsSent = 0, g_edSent = 0;
+static uint32_t g_wkFrames = 0, g_wkAir = 0, g_wkH = 0;
+static int g_wkEdN = 0, g_wkEdP50Sum = 0, g_wkEdMax = -128, g_wkEdBusySum = 0;
 
 struct WalkRes {
   int score, heardN, routersHeard, routersOk, routersGood;
@@ -757,17 +903,143 @@ struct WalkRes {
   int topIdx[6], topMed[6], topN;
   uint32_t frames;
   int wifiPps, wifiMax, wifiCh;
+  int secs;
+  float fps, airPct, mmwOrgPct, mmwTxPct;
+  int edP50, edMax, edBusy;   // -128/-1 = sem leitura
+  int interf;                 // 0-100, -1 = sem dado
+  uint32_t orgTotal;
+  int talkIdx[8], talkN;      // quem mais gera trafego (origem)
 };
 static WalkRes g_res;
 
-static void walkStart() {
-  for (int i = 0; i < g_nh; i++) g_h[i].wn = 0;
+static void walkOnHeartbeat(uint32_t fps, uint32_t airUs) {
+  if (!g_walking) return;
+  g_wkFrames += fps;
+  g_wkAir += airUs;
+  g_wkH++;
+}
+static void walkOnEd(int p50, int mx, int busy) {
+  if (!g_walking) return;
+  g_wkEdN++;
+  g_wkEdP50Sum += p50;
+  g_wkEdMax = std::max(g_wkEdMax, mx);
+  g_wkEdBusySum += busy;
+}
+
+// Interferencia 0-100 (maior = pior), o pior de dois sinais:
+//  ED: mediana da energia no canal Zigbee, -95 dBm = 0 ... -70 dBm = 100
+//  Wi-Fi: sinal mais forte no canal sobreposto (-85 = 0 ... -50 = 100),
+//         pesado pelo volume (100 pacotes/s ou mais = peso cheio)
+static int interfScore(int edP50, int wifiMax, int wifiPps, bool wifiOn) {
+  int ed = edP50 > -128 ? constrain((edP50 + 95) * 100 / 25, 0, 100) : -1;
+  int wf = -1;
+  if (wifiOn) {
+    int sig = constrain((wifiMax + 85) * 100 / 35, 0, 100);
+    wf = sig * std::min(wifiPps, 100) / 100;
+  }
+  return std::max(ed, wf);
+}
+static const char *interfText(int v) {
+  if (v < 0) return "?";
+  if (v < 25) return "baixa";
+  if (v < 50) return "media";
+  return "ALTA";
+}
+static uint16_t interfColor(int v) {
+  if (v < 0) return TFT_DARKGREY;
+  if (v < 25) return TFT_GREEN;
+  if (v < 50) return TFT_YELLOW;
+  return TFT_RED;
+}
+
+// ---------------------------------------------------- pontos: antes x depois
+struct PtRow {
+  String loc;
+  int bScore = -1, bInterf = -1, bMmw = -1;
+  int aScore = -1, aInterf = -1, aMmw = -1;
+};
+static std::vector<PtRow> g_pt;
+static int g_ptSel = 0;
+
+static PtRow *ptFind(const String &loc) {
+  for (auto &r : g_pt) if (r.loc.equalsIgnoreCase(loc)) return &r;
+  return nullptr;
+}
+
+static int colOf(const String &hdr, const char *name) {
+  int idx = 0, start = 0;
+  while (true) {
+    int c = hdr.indexOf(',', start);
+    String f = c < 0 ? hdr.substring(start) : hdr.substring(start, c);
+    f.trim();
+    if (f == name) return idx;
+    if (c < 0) return -1;
+    start = c + 1;
+    idx++;
+  }
+}
+
+static void loadPontos() {
+  g_pt.clear();
+  for (auto &p : g_points) { PtRow r; r.loc = p; g_pt.push_back(r); }
+  if (!g_sdOk) return;
+  File f = SD.open("/zigbee/walk_summary.csv");
+  if (!f) return;
+  String hdr = f.readStringUntil('\n');
+  int cLoc = colOf(hdr, "location"), cPh = colOf(hdr, "phase"), cSc = colOf(hdr, "score");
+  int cIn = colOf(hdr, "interf"), cMm = colOf(hdr, "mmw_orig_pct");
+  if (cLoc < 0 || cSc < 0) { f.close(); return; }
+  char buf[400];
+  char *fl[40];
+  while (f.available()) {
+    int n = f.readBytesUntil('\n', buf, sizeof(buf) - 1);
+    buf[n] = 0;
+    if (n && buf[n - 1] == '\r') buf[n - 1] = 0;
+    int nf = splitCsv(buf, fl, 40);
+    if (nf <= cLoc || nf <= cSc) continue;
+    String loc = fl[cLoc];
+    PtRow *r = ptFind(loc);
+    if (!r) { PtRow nr; nr.loc = loc; g_pt.push_back(nr); r = &g_pt.back(); }
+    bool base = cPh < 0 || nf <= cPh || strcmp(fl[cPh], "depois") != 0;
+    int sc = atoi(fl[cSc]);
+    int in = (cIn >= 0 && nf > cIn) ? atoi(fl[cIn]) : -1;
+    int mm = (cMm >= 0 && nf > cMm) ? (int)atof(fl[cMm]) : -1;
+    if (base) { r->bScore = sc; r->bInterf = in; r->bMmw = mm; }
+    else { r->aScore = sc; r->aInterf = in; r->aMmw = mm; }
+  }
+  f.close();
+}
+
+// ---------------------------------------------------------------- entrada
+// lista filtrada pelo texto digitado; no fim, "+ novo" com o texto digitado
+static void walkChoices(std::vector<String> &out) {
+  out.clear();
+  String q = g_loc;
+  q.toLowerCase();
+  bool exact = false;
+  for (auto &p : g_points) {
+    String l = p;
+    l.toLowerCase();
+    if (!q.length() || l.indexOf(q) >= 0) out.push_back(p);
+    if (l == q) exact = true;
+  }
+  if (g_loc.length() && !exact) out.push_back("+ " + g_loc);
+}
+
+static void walkStart(const String &loc) {
+  g_loc = loc;
+  for (int i = 0; i < g_nh; i++) { g_h[i].wn = 0; g_h[i].wTx = g_h[i].wTxB = g_h[i].wOrg = 0; }
   g_walking = true;
   g_wStart = millis();
   g_wFrames0 = g_framesTotal;
-  g_beaconsSent = 0;
+  g_beaconsSent = g_edSent = 0;
+  g_wkFrames = g_wkAir = g_wkH = 0;
+  g_wkEdN = g_wkEdP50Sum = g_wkEdBusySum = 0;
+  g_wkEdMax = -128;
   g_wifiAccPps = g_wifiAccN = 0;
   g_wifiAccMax = -127;
+  g_note = "";
+  g_resPage = 0;
   g_ws = W_CAPTURE;
   beep(1800, 80);
 }
@@ -782,10 +1054,23 @@ static void walkFinish() {
   r.wifiPps = g_wifiAccN ? g_wifiAccPps / g_wifiAccN : 0;
   r.wifiMax = g_wifiAccMax;
   r.wifiCh = g_wifiMonCh;
+  r.secs = g_wkH;
+  r.fps = g_wkH ? (float)g_wkFrames / g_wkH : 0;
+  r.airPct = g_wkH ? g_wkAir / (g_wkH * 10000.0f) : 0;
+  r.edP50 = g_wkEdN ? g_wkEdP50Sum / g_wkEdN : -128;
+  r.edMax = g_wkEdN ? g_wkEdMax : -128;
+  r.edBusy = g_wkEdN ? g_wkEdBusySum / g_wkEdN : -1;
+  r.interf = interfScore(r.edP50, r.wifiMax, r.wifiPps, g_wifiAccN > 0);
   char buf[24];
   std::vector<std::pair<int, int>> rt;  // (mediana, idx)
+  std::vector<std::pair<uint32_t, int>> tk;  // (origem, idx)
+  uint32_t txTot = 0, txMmw = 0, orgMmw = 0;
   for (int i = 0; i < g_nh; i++) {
     Heard &h = g_h[i];
+    txTot += h.wTx;
+    r.orgTotal += h.wOrg;
+    if (isMmw(h)) { txMmw += h.wTx; orgMmw += h.wOrg; }
+    if (h.wOrg) tk.push_back({h.wOrg, i});
     if (!h.wn) continue;
     r.heardN++;
     int m = medianOf(h.w, h.wn);
@@ -796,11 +1081,16 @@ static void walkFinish() {
     if (m >= -70) r.routersGood++;
     rt.push_back({m, i});
   }
+  r.mmwOrgPct = r.orgTotal ? 100.0f * orgMmw / r.orgTotal : 0;
+  r.mmwTxPct = txTot ? 100.0f * txMmw / txTot : 0;
   std::sort(rt.begin(), rt.end(), [](const std::pair<int, int> &a, const std::pair<int, int> &b) { return a.first > b.first; });
+  std::sort(tk.begin(), tk.end(), [](const std::pair<uint32_t, int> &a, const std::pair<uint32_t, int> &b) { return a.first > b.first; });
   if (rt.size() > 0) { r.best = rt[0].first; strcpy(r.bestLab, heardLabel(g_h[rt[0].second], buf)); }
   if (rt.size() > 1) { r.second = rt[1].first; strcpy(r.secondLab, heardLabel(g_h[rt[1].second], buf)); }
   r.topN = std::min<int>(6, rt.size());
   for (int k = 0; k < r.topN; k++) { r.topIdx[k] = rt[k].second; r.topMed[k] = rt[k].first; }
+  r.talkN = std::min<int>(8, tk.size());
+  for (int k = 0; k < r.talkN; k++) r.talkIdx[k] = tk[k].second;
 
   // nota: 60% qualidade do melhor link, 40% redundancia (routers >= -80)
   int linkPart = constrain((r.best + 95) * 60 / 45, 0, 60);
@@ -809,25 +1099,31 @@ static void walkFinish() {
 
   if (g_sdOk) {
     String s = String(g_session) + "," + g_point + "," + g_loc + "," + millis() + "," +
+               (g_baseline ? "baseline" : "depois") + "," + (g_transport == T_ENOW ? "enow" : "cabo") + "," +
                r.score + "," + r.routersHeard + "," + r.routersOk + "," + r.routersGood + "," +
                r.best + "," + r.bestLab + "," + r.second + "," + r.secondLab + "," +
-               r.coord + "," + r.frames + "," + r.wifiCh + "," + r.wifiPps + "," + r.wifiMax;
+               r.coord + "," + r.frames + "," + r.secs + "," + String(r.fps, 1) + "," +
+               String(r.airPct, 1) + "," + String(r.mmwOrgPct, 1) + "," + String(r.mmwTxPct, 1) + "," +
+               r.edP50 + "," + r.edMax + "," + r.edBusy + "," +
+               r.wifiCh + "," + r.wifiPps + "," + r.wifiMax + "," + r.interf;
     appendLine("/zigbee/walk_summary.csv",
-               "session,point,location,ms,score,routers_heard,routers_ok,routers_good,"
-               "best_rssi,best,second_rssi,second,coord_rssi,frames,wifi_ch,wifi_pps,wifi_max_rssi",
+               "session,point,location,ms,phase,transport,score,routers_heard,routers_ok,routers_good,"
+               "best_rssi,best,second_rssi,second,coord_rssi,frames,secs,fps,air_pct,mmw_orig_pct,mmw_tx_pct,"
+               "ed_p50,ed_max,ed_busy,wifi_ch,wifi_pps,wifi_max_rssi,interf",
                s);
     for (int i = 0; i < g_nh; i++) {
       Heard &h = g_h[i];
-      if (!h.wn) continue;
+      if (!h.wn && !h.wOrg && !h.wTx) continue;
       int8_t mx = -127;
       for (int k = 0; k < h.wn; k++) mx = std::max(mx, h.w[k]);
       String d = String(g_session) + "," + g_point + "," + g_loc + "," + String(h.a, HEX) + "," +
-                 heardLabel(h, buf) + "," + heardType(h) + "," + medianOf(h.w, h.wn) + "," +
-                 mx + "," + h.wn;
+                 heardLabel(h, buf) + "," + heardType(h) + "," + (h.wn ? medianOf(h.w, h.wn) : -127) + "," +
+                 mx + "," + h.wn + "," + h.wTx + "," + h.wTxB + "," + h.wOrg + "," + (isMmw(h) ? 1 : 0);
       appendLine("/zigbee/walk_detail.csv",
-                 "session,point,location,nwk,label,type,median,max,count", d);
+                 "session,point,location,nwk,label,type,median,max,count,tx_frames,tx_bytes,orig_frames,mmw", d);
     }
   }
+  loadPontos();
   g_ws = W_RESULT;
   if (r.score >= 50) { beep(2400, 80); delay(90); beep(3000, 120); }
   else { beep(700, 300); }
@@ -847,73 +1143,151 @@ static uint16_t scoreColor(int s) {
 }
 
 static void drawWalk() {
-  drawHeader("WALK");
+  drawHeader(g_baseline ? "WALK base" : "WALK dep.");
   if (g_ws == W_INPUT) {
     canvas.setTextColor(TFT_LIGHTGREY);
-    canvas.setCursor(3, 18);
-    canvas.printf("Sessao %lu  ponto %lu", (unsigned long)g_session, (unsigned long)g_point + 1);
-    canvas.setCursor(3, 34);
+    canvas.setCursor(3, 15);
+    canvas.printf("Sessao %lu ponto %lu  fase: %s", (unsigned long)g_session, (unsigned long)g_point + 1,
+                  g_baseline ? "BASELINE" : "DEPOIS");
+    canvas.drawRect(3, 25, 234, 13, TFT_CYAN);
     canvas.setTextColor(TFT_WHITE);
-    canvas.print("Nome do local:");
-    canvas.drawRect(3, 46, 234, 16, TFT_CYAN);
-    canvas.setCursor(7, 50);
+    canvas.setCursor(6, 28);
     canvas.print(g_loc);
     if ((millis() / 500) % 2) canvas.print("_");
-    canvas.setTextColor(TFT_DARKGREY);
-    canvas.setCursor(3, 72);
-    canvas.print("Fique parado no ponto, segure o\nCardputer na altura onde o router\nficaria (tomada/interruptor).");
-    drawFooter("ENTER mede 30s   TAB tela");
+    std::vector<String> ch;
+    walkChoices(ch);
+    if (g_sel >= (int)ch.size()) g_sel = std::max(0, (int)ch.size() - 1);
+    int first = std::max(0, std::min(g_sel - 3, (int)ch.size() - 8));
+    int y = 41;
+    for (int k = first; k < (int)ch.size() && y < 120; k++, y += 10) {
+      bool sel = k == g_sel;
+      if (sel) canvas.fillRect(0, y - 1, 240, 10, 0x2124);
+      canvas.setTextColor(sel ? TFT_CYAN : TFT_LIGHTGREY);
+      canvas.setCursor(4, y);
+      canvas.print(ch[k]);
+      PtRow *r = ptFind(ch[k]);
+      if (r) {
+        int sc = g_baseline ? r->bScore : (r->aScore >= 0 ? r->aScore : r->bScore);
+        if (sc >= 0) {
+          canvas.setTextColor(scoreColor(sc));
+          canvas.setCursor(200, y);
+          canvas.printf("%3d", sc);
+        }
+        if (r->bScore >= 0 && g_baseline) {
+          canvas.setTextColor(TFT_DARKGREY);
+          canvas.setCursor(222, y);
+          canvas.print("ok");
+        }
+      }
+    }
+    if (ch.empty()) {
+      canvas.setTextColor(TFT_DARKGREY);
+      canvas.setCursor(4, 44);
+      canvas.print("sem points.txt: digite o nome");
+    }
+    drawFooter("; . escolhe  ENTER mede 30s  TAB");
   } else if (g_ws == W_CAPTURE) {
     uint32_t el = millis() - g_wStart;
     canvas.setTextColor(TFT_WHITE);
-    canvas.setCursor(3, 18);
+    canvas.setCursor(3, 16);
     canvas.printf("Medindo: %s", g_loc.c_str());
     int left = (WALK_MS - std::min(el, WALK_MS)) / 1000;
     canvas.setTextSize(3);
     canvas.setTextColor(TFT_CYAN);
-    canvas.setCursor(90, 36);
+    canvas.setCursor(90, 28);
     canvas.printf("%2d", left);
     canvas.setTextSize(1);
-    canvas.drawRect(10, 70, 220, 8, TFT_DARKGREY);
-    canvas.fillRect(11, 71, 218 * std::min(el, WALK_MS) / WALK_MS, 6, TFT_CYAN);
+    canvas.drawRect(10, 55, 220, 8, TFT_DARKGREY);
+    canvas.fillRect(11, 56, 218 * std::min(el, WALK_MS) / WALK_MS, 6, TFT_CYAN);
     int rh = 0, n = 0;
-    for (int i = 0; i < g_nh; i++) if (g_h[i].wn) { n++; if (isRouterish(g_h[i])) rh++; }
+    uint32_t org = 0, orgM = 0;
+    for (int i = 0; i < g_nh; i++) {
+      if (g_h[i].wn) { n++; if (isRouterish(g_h[i])) rh++; }
+      org += g_h[i].wOrg;
+      if (isMmw(g_h[i])) orgM += g_h[i].wOrg;
+    }
     canvas.setTextColor(TFT_LIGHTGREY);
-    canvas.setCursor(3, 86);
-    canvas.printf("dispositivos: %d  routers: %d\nbeacons enviados: %d\nWi-Fi ch%d: %lu pac/s, max %d dBm", n, rh, g_beaconsSent,
-                  g_wifiMonCh, (unsigned long)g_wifiPps, g_wifiMaxRssi);
+    canvas.setCursor(3, 68);
+    canvas.printf("dispositivos: %d  routers: %d\n", n, rh);
+    canvas.printf("ar: %.1f%%  mmW geram %d%% do trafego\n", g_wkH ? g_wkAir / (g_wkH * 10000.0f) : 0.0f,
+                  org ? (int)(100 * orgM / org) : 0);
+    canvas.printf("ED: %s dBm  beacons %d\n", g_wkEdN ? String(g_wkEdP50Sum / g_wkEdN).c_str() : "--", g_beaconsSent);
+    canvas.printf("Wi-Fi ch%d: %lu pac/s, max %d dBm", g_wifiMonCh, (unsigned long)g_wifiPps, g_wifiMaxRssi);
     drawFooter("nao se mexa...   DEL cancela");
   } else {
     WalkRes &r = g_res;
-    canvas.setTextColor(TFT_WHITE);
-    canvas.setCursor(3, 16);
-    canvas.print(g_loc);
-    canvas.setTextSize(2);
-    canvas.setTextColor(scoreColor(r.score));
-    canvas.setCursor(3, 27);
-    canvas.printf("%d %s", r.score, scoreText(r.score));
-    canvas.setTextSize(1);
-    canvas.setTextColor(TFT_LIGHTGREY);
-    canvas.setCursor(130, 27);
-    canvas.printf("routers %d", r.routersHeard);
-    canvas.setCursor(130, 36);
-    canvas.printf(">=-80: %d >=-70: %d", r.routersOk, r.routersGood);
-    canvas.setCursor(3, 46);
-    canvas.printf("coord: %s", r.coord > -127 ? String(r.coord).c_str() : "nao ouvido");
-    canvas.setCursor(130, 46);
-    canvas.setTextColor(r.wifiPps > 300 ? TFT_ORANGE : TFT_MAGENTA);
-    canvas.printf("WiFi%d %dp/s", r.wifiCh, r.wifiPps);
-    int y = 57;
     char buf[24];
-    for (int k = 0; k < r.topN && y < 120; k++, y += 10) {
-      canvas.setTextColor(rssiColor(r.topMed[k]));
-      canvas.setCursor(3, y);
-      canvas.printf("%4d", r.topMed[k]);
+    if (g_resPage == 0) {
       canvas.setTextColor(TFT_WHITE);
-      canvas.setCursor(32, y);
-      canvas.print(heardLabel(g_h[r.topIdx[k]], buf));
+      canvas.setCursor(3, 15);
+      canvas.print(g_loc);
+      canvas.setTextSize(2);
+      canvas.setTextColor(scoreColor(r.score));
+      canvas.setCursor(3, 25);
+      canvas.printf("%d %s", r.score, scoreText(r.score));
+      canvas.setTextSize(1);
+      canvas.setTextColor(TFT_LIGHTGREY);
+      canvas.setCursor(130, 25);
+      canvas.printf("routers %d", r.routersHeard);
+      canvas.setCursor(130, 34);
+      canvas.printf(">=-80: %d >=-70: %d", r.routersOk, r.routersGood);
+      canvas.setCursor(3, 44);
+      canvas.printf("coord %s", r.coord > -127 ? String(r.coord).c_str() : "--");
+      canvas.setCursor(80, 44);
+      canvas.setTextColor(interfColor(r.interf));
+      if (r.interf >= 0) canvas.printf("interf %d %s", r.interf, interfText(r.interf));
+      else canvas.print("interf ? (sem ED/Wi-Fi)");
+      canvas.setTextColor(TFT_LIGHTGREY);
+      canvas.setCursor(3, 54);
+      canvas.printf("ar %.1f%%  mmW geram %.0f%% do trafego", r.airPct, r.mmwOrgPct);
+      canvas.setCursor(3, 64);
+      PtRow *pr = ptFind(g_loc);
+      if (!g_baseline && pr && pr->bScore >= 0) {
+        int d = r.score - pr->bScore;
+        canvas.setTextColor(d >= 0 ? TFT_GREEN : TFT_RED);
+        canvas.printf("antes %d -> agora %d (%+d)", pr->bScore, r.score, d);
+        if (pr->bMmw >= 0) canvas.printf(" mmW %d%%", pr->bMmw);
+      } else {
+        canvas.setTextColor(TFT_DARKGREY);
+        canvas.print(g_baseline ? "gravado como baseline" : "sem baseline deste ponto");
+      }
+      int y = 75;
+      for (int k = 0; k < r.topN && y < 106; k++, y += 10) {
+        canvas.setTextColor(rssiColor(r.topMed[k]));
+        canvas.setCursor(3, y);
+        canvas.printf("%4d", r.topMed[k]);
+        canvas.setTextColor(TFT_WHITE);
+        canvas.setCursor(32, y);
+        canvas.print(heardLabel(g_h[r.topIdx[k]], buf));
+      }
+    } else {
+      canvas.setTextColor(TFT_WHITE);
+      canvas.setCursor(3, 15);
+      canvas.printf("Quem gera trafego (%lu quadros)", (unsigned long)r.orgTotal);
+      int y = 26;
+      for (int k = 0; k < r.talkN && y < 106; k++, y += 10) {
+        Heard &h = g_h[r.talkIdx[k]];
+        float ps = r.secs ? (float)h.wOrg / r.secs : 0;
+        canvas.setTextColor(isMmw(h) ? TFT_ORANGE : TFT_LIGHTGREY);
+        canvas.setCursor(3, y);
+        canvas.printf("%4.1f/s %3d%%", ps, r.orgTotal ? (int)(100 * h.wOrg / r.orgTotal) : 0);
+        canvas.setCursor(78, y);
+        canvas.print(heardLabel(h, buf));
+      }
+      if (!r.talkN) {
+        canvas.setTextColor(TFT_DARKGREY);
+        canvas.setCursor(3, 30);
+        canvas.print("nenhum quadro de dados decodificado");
+      }
     }
-    drawFooter(g_sdOk ? "salvo no SD. ENTER proximo ponto" : "SEM SD! ENTER proximo ponto");
+    // nota digitada
+    canvas.setTextColor(TFT_CYAN);
+    canvas.setCursor(3, 112);
+    canvas.print("nota: ");
+    canvas.setTextColor(TFT_WHITE);
+    canvas.print(g_note);
+    if ((millis() / 500) % 2) canvas.print("_");
+    drawFooter(g_sdOk ? "/ pagina  ENTER salva e proximo" : "SEM SD!  / pagina  ENTER proximo");
   }
 }
 
@@ -926,7 +1300,70 @@ static void walkTick() {
     linkSend("BEACON");
     g_beaconsSent++;
   }
-  if (el >= WALK_MS) walkFinish();
+  // energia no canal em 4s, 11s, 18s, 25s (o C6 para de escutar ~0,2 s)
+  static const uint32_t edMarks[] = {4000, 11000, 18000, 25000};
+  if (g_edSent < 4 && el >= edMarks[g_edSent]) {
+    linkSend("ED 40");
+    g_edSent++;
+  }
+  // espera a resposta do ultimo ED (no ESP-NOW pode levar ~2 s)
+  if (el >= WALK_MS && (g_wkEdN >= 4 || el >= WALK_MS + 3000)) walkFinish();
+}
+
+static void walkSaveNote() {
+  if (g_note.length() && g_sdOk)
+    appendLine("/zigbee/notes.csv", "session,point,location,ms,note",
+               String(g_session) + "," + g_point + "," + g_loc + "," + millis() + "," + g_note);
+}
+
+// ------------------------------------------------------------ tela PONTOS
+static int g_phaseConfirm = 0;
+static uint32_t g_phaseConfirmT = 0;
+static void drawPontos() {
+  drawHeader("PONTOS");
+  canvas.setTextColor(g_baseline ? TFT_ORANGE : TFT_GREEN);
+  canvas.setCursor(3, 15);
+  canvas.printf("fase: %s", g_baseline ? "BASELINE (antes)" : "DEPOIS");
+  canvas.setTextColor(TFT_DARKGREY);
+  canvas.setCursor(150, 15);
+  canvas.print("antes depois");
+  if (g_ptSel >= (int)g_pt.size()) g_ptSel = std::max(0, (int)g_pt.size() - 1);
+  int first = std::max(0, std::min(g_ptSel - 3, (int)g_pt.size() - 8));
+  int y = 26;
+  for (int k = first; k < (int)g_pt.size() && y < 106; k++, y += 10) {
+    PtRow &r = g_pt[k];
+    bool sel = k == g_ptSel;
+    if (sel) canvas.fillRect(0, y - 1, 240, 10, 0x2124);
+    canvas.setTextColor(sel ? TFT_CYAN : TFT_LIGHTGREY);
+    canvas.setCursor(3, y);
+    canvas.print(r.loc.substring(0, 24));
+    if (r.bScore >= 0) { canvas.setTextColor(scoreColor(r.bScore)); canvas.setCursor(156, y); canvas.printf("%3d", r.bScore); }
+    if (r.aScore >= 0) { canvas.setTextColor(scoreColor(r.aScore)); canvas.setCursor(192, y); canvas.printf("%3d", r.aScore); }
+    if (r.bScore >= 0 && r.aScore >= 0) {
+      int d = r.aScore - r.bScore;
+      canvas.setTextColor(d >= 0 ? TFT_GREEN : TFT_RED);
+      canvas.setCursor(214, y);
+      canvas.printf("%+d", d);
+    }
+  }
+  if (g_pt.empty()) {
+    canvas.setTextColor(TFT_DARKGREY);
+    canvas.setCursor(3, 30);
+    canvas.print("nenhum ponto (points.txt ou walk)");
+  } else {
+    PtRow &r = g_pt[g_ptSel];
+    canvas.setTextColor(TFT_LIGHTGREY);
+    canvas.setCursor(3, 108);
+    canvas.printf("interf %s>%s  mmW %s>%s%%",
+                  r.bInterf >= 0 ? String(r.bInterf).c_str() : "-", r.aInterf >= 0 ? String(r.aInterf).c_str() : "-",
+                  r.bMmw >= 0 ? String(r.bMmw).c_str() : "-", r.aMmw >= 0 ? String(r.aMmw).c_str() : "-");
+  }
+  if (g_phaseConfirm && millis() - g_phaseConfirmT < 3000)
+    drawFooter(g_baseline ? "b de novo: mudar para DEPOIS" : "b de novo: voltar p/ BASELINE");
+  else {
+    g_phaseConfirm = 0;
+    drawFooter("; . rola  b troca fase  TAB tela");
+  }
 }
 
 // --------------------------------------------------------------- survey
@@ -1060,6 +1497,13 @@ static void enowLinkTick() {
   switch (g_enState) {
     case EN_OK:
     case EN_STAY1:
+      if (g_enState == EN_OK && g_enowCh != target) {   // canal Zigbee mudou (SCAN)
+        wifiMonStop();
+        g_migFails = 0;
+        g_enState = EN_HUNT;
+        g_enT = g_enHop = g_lastHb - 1;
+        break;
+      }
       if (now - g_lastHb > 6000) {
         // perdeu o C6 logo depois de ligar o monitor: provavel conflito promiscuo x ESP-NOW
         if (g_wifiMonOn && now - g_monStartT < 15000 && ++g_monConflicts >= 2) {
@@ -1227,8 +1671,8 @@ static void drawLink() {
   canvas.printf("rx %lu perd %lu (%.1f%%) cheio %lu", (unsigned long)g_enowPk, (unsigned long)g_enowLost,
                 tot ? 100.0f * g_enowLost / tot : 0.0f, (unsigned long)g_enowOvf);
   canvas.setCursor(3, 55);
-  canvas.printf("cmds ok %lu falha %lu ultimo %lums", (unsigned long)g_cmdOk, (unsigned long)g_cmdFail,
-                (unsigned long)g_cmdRtt);
+  canvas.printf("cmds ok %lu falha %lu %lums ck! %lu", (unsigned long)g_cmdOk, (unsigned long)g_cmdFail,
+                (unsigned long)g_cmdRtt, (unsigned long)g_ckBad);
   canvas.setCursor(3, 65);
   canvas.printf("monitor WiFi%d %s  pac. do C6: %lu", target,
                 g_wifiMonOn ? "on" : g_monUserOff ? "off(w)" : g_monDisabled ? "conflito" : "off",
@@ -1267,7 +1711,7 @@ static void drawLink() {
     canvas.setTextColor(TFT_DARKGREY);
     canvas.print("Teste A/B: com o cabo ligado, ENTER.\nCompara cabo x ESP-NOW (48 s).");
   }
-  drawFooter(g_transport == T_UART ? "ENTER A/B  j janela  w wifi" : "j janela  w monitor wifi");
+  drawFooter(g_transport == T_UART ? "ENTER A/B j janela w wifi s scan" : "j janela  w wifi  s procura rede");
 }
 
 static void sendWinPreset() {
@@ -1280,6 +1724,59 @@ static void toggleMon() {
   g_monUserOff = !g_monUserOff;
   if (g_monUserOff) { wifiMonStop(); setStatus("monitor Wi-Fi desligado"); }
   else { g_monDisabled = false; g_monConflicts = 0; wifiMonStart(); setStatus("monitor Wi-Fi ligado"); }
+}
+
+// ------------------------------------------------- deteccao da rede (SCAN)
+// O C6 manda beacon request em 11..26. Fica com o PAN do config.txt (se
+// houver) ou com a rede que mais respondeu.
+static void applyChannel(int ch) {
+  g_channel = ch;
+  char c[12];
+  snprintf(c, sizeof(c), "CH %d", ch);
+  linkSend(c);
+  if (g_transport == T_UART) { wifiMonStop(); wifiMonStart(); }
+  // no ESP-NOW o enowLinkTick ve o canal novo e migra junto com o C6
+}
+
+static void runScan() {
+  g_scanNets.clear();
+  g_scanBusy = true;
+  linkSend("SCAN");
+  uint32_t t0 = millis();
+  while (g_scanBusy && millis() - t0 < 16000) {
+    enowCmdTick();
+    pollLink();
+    if ((millis() / 100) % 3 == 0) {
+      canvas.fillSprite(TFT_BLACK);
+      canvas.setTextColor(TFT_CYAN);
+      canvas.setCursor(4, 4);
+      canvas.printf("TH ZIGBEE FIELD %s\n\n", APP_VER);
+      canvas.setTextColor(TFT_WHITE);
+      canvas.printf(" Procurando a rede Zigbee\n (beacon request nos canais 11-26)\n\n");
+      canvas.setTextColor(TFT_LIGHTGREY);
+      canvas.printf(" %lus  redes: %d\n", (unsigned long)((millis() - t0) / 1000), (int)g_scanNets.size());
+      if (g_panSet) canvas.printf(" procurando PAN %04x\n", g_pan);
+      canvas.pushSprite(0, 0);
+    }
+    delay(5);
+  }
+  g_scanBusy = false;
+  int best = -1;
+  for (int i = 0; i < (int)g_scanNets.size(); i++) {
+    ScanNet &n = g_scanNets[i];
+    if (g_panSet && n.pan != g_pan) continue;
+    if (best < 0 || n.n > g_scanNets[best].n || (n.n == g_scanNets[best].n && n.rssi > g_scanNets[best].rssi)) best = i;
+  }
+  if (best >= 0) {
+    g_pan = g_scanNets[best].pan;
+    applyChannel(g_scanNets[best].ch);
+    char m[48];
+    snprintf(m, sizeof(m), "rede: canal %d PAN %04x (%d beacons)", g_channel, g_pan, g_scanNets[best].n);
+    setStatus(m, 5000);
+  } else {
+    applyChannel(g_channel);
+    setStatus(String("rede nao achada, usando canal ") + g_channel, 6000);
+  }
 }
 
 // ---------------------------------------------------------------- input
@@ -1303,18 +1800,67 @@ static void handleKeys() {
   if (ks.tab) {
     if (g_ws == W_CAPTURE || g_ab.active) return;
     g_scr = (Screen)((g_scr + 1) % SCR_N);
+    if (g_scr == SCR_PONTOS) loadPontos();
     beep(1500, 20);
     return;
   }
   if (g_scr == SCR_WALK) {
     if (g_ws == W_INPUT) {
-      for (char c : ks.word) if (g_loc.length() < 30 && c != ',') g_loc += c;
-      if (ks.del && g_loc.length()) g_loc.remove(g_loc.length() - 1);
-      if (ks.enter && g_loc.length()) walkStart();
+      // ; e . (setas do Cardputer) escolhem na lista; o resto digita/filtra
+      for (char c : ks.word) {
+        if (c == ';') g_sel = std::max(0, g_sel - 1);
+        else if (c == '.') g_sel++;
+        else if (c != ',' && g_loc.length() < 30) { g_loc += c; g_sel = 0; }
+      }
+      if (ks.del && g_loc.length()) { g_loc.remove(g_loc.length() - 1); g_sel = 0; }
+      if (ks.enter) {
+        std::vector<String> ch;
+        walkChoices(ch);
+        if (!ch.empty()) {
+          String pick = ch[std::min(g_sel, (int)ch.size() - 1)];
+          if (pick.startsWith("+ ")) pick = pick.substring(2);
+          pick.trim();
+          if (pick.length()) walkStart(pick);
+        }
+      }
     } else if (g_ws == W_CAPTURE) {
       if (ks.del) { g_walking = false; g_ws = W_INPUT; setStatus("cancelado"); }
     } else if (g_ws == W_RESULT) {
-      if (ks.enter) { g_loc = ""; g_ws = W_INPUT; }
+      for (char c : ks.word) {
+        if (c == '/' || c == ',') g_resPage ^= 1;
+        else if (g_note.length() < 60) g_note += c;
+      }
+      if (ks.del && g_note.length()) g_note.remove(g_note.length() - 1);
+      if (ks.enter) {
+        walkSaveNote();
+        if (g_note.length()) setStatus("nota salva");
+        g_loc = "";
+        g_sel = 0;
+        g_ws = W_INPUT;
+      }
+    }
+    return;
+  }
+  if (g_scr == SCR_PONTOS) {
+    for (char c : ks.word) {
+      if (c == ';') g_ptSel = std::max(0, g_ptSel - 1);
+      else if (c == '.') g_ptSel = std::min(g_ptSel + 1, std::max(0, (int)g_pt.size() - 1));
+      else if (c == 'b') {
+        if (g_phaseConfirm && millis() - g_phaseConfirmT < 3000) {
+          g_baseline = !g_baseline;
+          savePhase();
+          g_phaseConfirm = 0;
+          setStatus(g_baseline ? "fase: BASELINE" : "fase: DEPOIS");
+          beep(2200, 60);
+        } else {
+          g_phaseConfirm = 1;
+          g_phaseConfirmT = millis();
+        }
+      }
+    }
+    if (ks.enter && !g_pt.empty()) {   // mede este ponto agora
+      g_scr = SCR_WALK;
+      walkStart(g_pt[g_ptSel].loc);
     }
     return;
   }
@@ -1331,6 +1877,7 @@ static void handleKeys() {
         sendWinPreset();
         setStatus(String("janela ") + WIN_PRESETS[g_winPreset].name);
       } else if (c == 'w') toggleMon();
+      else if (c == 's') runScan();
     }
     return;
   }
@@ -1368,6 +1915,8 @@ void setup() {
     loadConfig();
     loadRegistry();
     loadSession();
+    loadPoints();
+    loadPhase();
   }
   if (g_rotation >= 0 && g_rotation <= 3) fixRotation(g_rotation);  // rotation= no config.txt
   for (int c = 0; c < 27; c++) g_ed[c] = g_edAvg[c] = -128;
@@ -1379,6 +1928,11 @@ void setup() {
     g_enT = g_enHop = g_lastHb - 1;
     sendWinPreset();
   }
+  if (g_chAuto) {
+    bd_mark(7, "procurando a rede");
+    runScan();
+  }
+  loadPontos();
   bd_mark(6, "monitor Wi-Fi");
   wifiMonStart();
   bd_mark(100, "setup ok");
@@ -1403,6 +1957,7 @@ void loop() {
     canvas.setTextSize(1);
     if (g_scr == SCR_LIVE) drawLive();
     else if (g_scr == SCR_WALK) drawWalk();
+    else if (g_scr == SCR_PONTOS) drawPontos();
     else if (g_scr == SCR_SURVEY) drawSurvey();
     else drawLink();
     canvas.pushSprite(0, 0);
