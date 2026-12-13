@@ -2,31 +2,54 @@
  * TH ZigProbe — sonda 802.15.4 passiva para o Seeed XIAO ESP32-C6
  *
  * Ouve um canal Zigbee em modo promiscuo, decodifica os cabecalhos MAC/NWK
- * (que nao sao criptografados) e envia uma linha de texto por pacote para o
- * Cardputer via UART. Nao entra na rede e nao precisa da chave de rede.
+ * (que nao sao criptografados) e manda o resultado para o Cardputer.
+ * Nao entra na rede e nao precisa da chave de rede.
  *
  * Protocolo (linhas ASCII terminadas em \n, campos separados por virgula):
- *   H,ver,ch,frames,drops,acks_1s,frames_1s          heartbeat (1 Hz)
- *   D,ch,rssi,lqi,pan,macsrc,macdst,nwksrc,nwkdst,radius,nft,ieee
- *                                                    quadro de dados Zigbee
- *   C,ch,rssi,lqi,pan,macsrc,macdst,cmd               comando MAC (ex.: 04 data request)
- *   B,ch,rssi,lqi,pan,src,rcap,depth,edcap,extpan     beacon de router/coordenador
+ *   H,ver,ch,frames,drops,acks_1s,frames_1s,wch      heartbeat (1 Hz)
+ *   N,estado,tx,txerr,rx,wch,intervalo,janela        status do ESP-NOW (1 Hz)
+ *   D,ch,rssi,lqi,pan,macsrc,macdst,nwksrc,nwkdst,radius,nft,ieee   (so cabo)
+ *   C,ch,rssi,lqi,pan,macsrc,macdst,cmd                              (so cabo)
+ *   B,ch,rssi,lqi,pan,src,rcap,depth,edcap,extpan                    (so cabo)
+ *   R,ch,src,pan,n,rssi_med,rssi_max,lqi,flags,ieee  resumo por origem, 1x/s
+ *                                                    (so ESP-NOW; flags 1=beacon
+ *                                                    2=dados 4=comando MAC)
  *   E,ch,avg,max                                     energy detect (survey)
  *   S,begin|end                                      inicio/fim do survey
  *   OK,<texto> / ERR,<texto>                         respostas a comandos
  *
  * Comandos aceitos (Cardputer -> C6):
- *   CH <11-26>   troca o canal
- *   SURVEY       varre 11..26 medindo energia e volta ao canal atual
- *   BEACON       envia um Beacon Request (todos os routers ao alcance respondem)
- *   ANT INT|EXT  seleciona antena ceramica (padrao) ou U.FL externa
- *   ECHO 0|1     espelha a saida tambem no USB (debug no Mac)
+ *   CH <11-26>        troca o canal Zigbee
+ *   SURVEY            varre 11..26 medindo energia e volta ao canal atual
+ *   BEACON            envia um Beacon Request (todos os routers respondem)
+ *   ANT INT|EXT       antena ceramica (padrao) ou U.FL externa
+ *   ECHO 0|1          espelha a saida tambem no USB
+ *   ENOW ON|OFF       liga/desliga o ESP-NOW
+ *   WCH <1-13>        canal Wi-Fi do ESP-NOW
+ *   ENOW WIN <i> <j>  Wi-Fi acorda j ms a cada i ms (0 0 = sempre acordado)
+ *   LED 0|1           apaga/liga o LED
+ *   KA                keepalive silencioso (o Cardputer manda a cada 3 s)
  *   PING
  *
- * Transportes: UART (cabo no header/Grove do Cardputer) e ESP-NOW (broadcast,
- * canal Wi-Fi 1). O C6 liga com ESP-NOW ativo; no primeiro comando que chegar
- * pela UART ele desliga o Wi-Fi para dar o radio inteiro ao 802.15.4.
- * Pacote ESP-NOW: "ZF1" + tipo ('L' linhas do C6 | 'C' comando) [+ seq] + texto.
+ * Transportes: UART (cabo no header/Grove do Cardputer) e ESP-NOW (broadcast).
+ * O C6 liga com ESP-NOW no canal Wi-Fi 1. O Cardputer depois pede WCH para o
+ * canal Wi-Fi que ele monitora (13 para Zigbee 25). Sem keepalive por 12 s o
+ * C6 volta sozinho para o canal 1. O primeiro comando que chega pela UART
+ * desliga o ESP-NOW (radio todo para o Zigbee); dai em diante so ENOW ON/OFF.
+ *
+ * Pacotes ESP-NOW ("ZF2" + tipo):
+ *   'L' seq16(LE) texto      linhas do C6 (seq detecta perda no Cardputer)
+ *   'C' seq8 texto           comando do Cardputer
+ *   'A' seq8                 confirmacao do comando (o Cardputer reenvia ate chegar)
+ *
+ * LED (amarelo, GPIO15), em ordem de prioridade:
+ *   3 piscadas rapidas            ligou
+ *   pisca rapido (10 Hz)          survey em andamento
+ *   5 piscadas a cada 2 s         erro no Wi-Fi/ESP-NOW
+ *   aceso 1 s / apagado 1 s       nenhum quadro Zigbee nos ultimos 5 s
+ *   aceso fixo, cintilando        cabo ligado (cada quadro Zigbee apaga 15 ms)
+ *   2 piscadas a cada 2 s         ESP-NOW com o Cardputer
+ *   1 piscada a cada 2 s          sozinho, esperando o Cardputer
  */
 #include <stdio.h>
 #include <stdarg.h>
@@ -37,12 +60,12 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/queue.h"
+#include "freertos/semphr.h"
 #include "driver/uart.h"
 #include "driver/gpio.h"
 #include "esp_ieee802154.h"
 #include "esp_timer.h"
 #include "nvs_flash.h"
-#include "freertos/semphr.h"
 #include "esp_wifi.h"
 #include "esp_now.h"
 #include "esp_event.h"
@@ -50,13 +73,15 @@
 #include "esp_coexist.h"
 #include "driver/usb_serial_jtag.h"
 
-#define FW_VER      "0.2.1"
+#define FW_VER      "0.3.0"
 #define LINK_UART   UART_NUM_1
 #define LINK_TX     16      /* XIAO D6 */
 #define LINK_RX     17      /* XIAO D7 */
 #define LINK_BAUD   460800
 #define RF_SW_EN    3       /* XIAO C6: LOW liga o switch de RF */
 #define RF_ANT_SEL  14      /* XIAO C6: LOW = ceramica, HIGH = U.FL */
+#define LED_PIN     15      /* XIAO C6: LED amarelo do usuario */
+#define LED_ON      0       /* acende com nivel baixo */
 #define DEFAULT_CH  25
 
 typedef struct {
@@ -76,55 +101,148 @@ static volatile bool     s_busy;     /* durante survey */
 static bool s_echo;
 static uint8_t s_mac_seq = 0x5a;
 
+/* ultimo sinal de vida de cada lado (us, esp_timer) */
+static volatile int64_t s_last_uart_cmd = -100000000;
+static volatile int64_t s_last_enow_cmd = -100000000;
+static volatile int64_t s_last_frame    = 0;
+static bool s_uart_seen;
+
 /* ---------------------------------------------------------- ESP-NOW */
-#define ENOW_CH 1
-static const uint8_t ENOW_MAGIC[3] = {'Z', 'F', '1'};
+static const uint8_t ENOW_MAGIC[3] = {'Z', 'F', '2'};
 static const uint8_t ENOW_BCAST[6] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
+#define ENOW_HDR 6               /* magic(3) + 'L' + seq16 */
 static volatile bool s_enow_on;
+static bool s_wifi_ready;
+static volatile bool s_enow_err;
 static SemaphoreHandle_t s_enow_mx;
 static uint8_t s_enow_buf[250];
-static int s_enow_len;           /* bytes de texto depois do cabecalho de 4 */
-static QueueHandle_t s_cmdq;     /* comandos que chegaram por ESP-NOW */
-static int s_last_cmd_seq = -1;
+static int s_enow_len;           /* bytes de texto depois do cabecalho */
+static uint16_t s_enow_seq;
+static uint8_t s_wch = 1;        /* canal Wi-Fi do ESP-NOW */
+static uint16_t s_win_int = 2000, s_win_len = 150;
 static volatile uint32_t s_enow_tx, s_enow_txerr, s_enow_rx;
 static const char *s_enow_state = "init";
+
+typedef struct { uint8_t seq; bool dup; char txt[48]; } enow_cmd_t;
+static QueueHandle_t s_cmdq;     /* comandos que chegaram por ESP-NOW */
+static int s_last_cmd_seq = -1;
+
 static void enow_flush_locked(void)
 {
     if (s_enow_len <= 0) return;
-    if (esp_now_send(ENOW_BCAST, s_enow_buf, 4 + s_enow_len) == ESP_OK) s_enow_tx++;
-    else s_enow_txerr++;
+    s_enow_buf[4] = s_enow_seq & 0xff;
+    s_enow_buf[5] = s_enow_seq >> 8;
+    if (esp_now_send(ENOW_BCAST, s_enow_buf, ENOW_HDR + s_enow_len) == ESP_OK) {
+        s_enow_tx++;
+        s_enow_seq++;            /* so conta o que saiu: perda no Cardputer = ar */
+    } else {
+        s_enow_txerr++;
+    }
     s_enow_len = 0;
 }
+
 static void enow_push(const char *s, int n)
 {
-    if (!s_enow_on || n > 240) return;
+    if (!s_enow_on || n > (int)sizeof(s_enow_buf) - ENOW_HDR) return;
     xSemaphoreTake(s_enow_mx, portMAX_DELAY);
-    if (4 + s_enow_len + n > (int)sizeof(s_enow_buf)) enow_flush_locked();
-    memcpy(s_enow_buf + 4 + s_enow_len, s, n);
-    s_enow_len += n;
+    if (s_enow_on) {
+        if (ENOW_HDR + s_enow_len + n > (int)sizeof(s_enow_buf)) enow_flush_locked();
+        memcpy(s_enow_buf + ENOW_HDR + s_enow_len, s, n);
+        s_enow_len += n;
+    }
+    xSemaphoreGive(s_enow_mx);
+}
+
+static void enow_send_ack(uint8_t seq)
+{
+    uint8_t b[5] = {'Z', 'F', '2', 'A', seq};
+    xSemaphoreTake(s_enow_mx, portMAX_DELAY);
+    if (s_enow_on) esp_now_send(ENOW_BCAST, b, sizeof(b));
     xSemaphoreGive(s_enow_mx);
 }
 
 /* ------------------------------------------------------------ saida */
-static void out_line(const char *s, int n)
+static void out_uart(const char *s, int n)
 {
     uart_write_bytes(LINK_UART, s, n);
-    enow_push(s, n);
     if (s_echo || usb_serial_jtag_is_connected()) { fwrite(s, 1, n, stdout); fflush(stdout); }
+}
+
+/* dest: 1 = cabo/USB, 2 = ESP-NOW, 3 = os dois */
+static void voutf(int dest, const char *fmt, va_list ap)
+{
+    char line[192];
+    int n = vsnprintf(line, sizeof(line) - 2, fmt, ap);
+    if (n < 0) return;
+    if (n > (int)sizeof(line) - 2) n = sizeof(line) - 2;
+    line[n++] = '\n';
+    if (dest & 1) out_uart(line, n);
+    if (dest & 2) enow_push(line, n);
 }
 
 static void outf(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 static void outf(const char *fmt, ...)
 {
-    char line[192];
-    va_list ap;
-    va_start(ap, fmt);
-    int n = vsnprintf(line, sizeof(line) - 2, fmt, ap);
-    va_end(ap);
-    if (n < 0) return;
-    if (n > (int)sizeof(line) - 2) n = sizeof(line) - 2;
-    line[n++] = '\n';
-    out_line(line, n);
+    va_list ap; va_start(ap, fmt); voutf(3, fmt, ap); va_end(ap);
+}
+/* linha por quadro: so no cabo (no ESP-NOW vai o resumo R) */
+static void outf_frame(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void outf_frame(const char *fmt, ...)
+{
+    va_list ap; va_start(ap, fmt); voutf(1, fmt, ap); va_end(ap);
+}
+static void outf_enow(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void outf_enow(const char *fmt, ...)
+{
+    va_list ap; va_start(ap, fmt); voutf(2, fmt, ap); va_end(ap);
+}
+
+/* ------------------------------------------------------- resumo (ESP-NOW) */
+#define AGG_MAX 112
+typedef struct {
+    uint16_t src, pan;
+    uint16_t n;
+    int32_t  rsum;
+    int8_t   rmax;
+    uint8_t  lqi;
+    uint8_t  flags;
+    uint64_t ieee;
+} agg_t;
+static agg_t s_agg[AGG_MAX];
+static int s_nagg;
+static uint32_t s_agg_over;
+
+static void agg_add(uint16_t src, uint16_t pan, int rssi, int lqi, uint8_t flag, uint64_t ieee)
+{
+    if (!s_enow_on) return;
+    if (src == 0xffff || src == 0xfffe) return;
+    agg_t *a = NULL;
+    for (int i = 0; i < s_nagg; i++)
+        if (s_agg[i].src == src && s_agg[i].pan == pan) { a = &s_agg[i]; break; }
+    if (!a) {
+        if (s_nagg >= AGG_MAX) { s_agg_over++; return; }
+        a = &s_agg[s_nagg++];
+        memset(a, 0, sizeof(*a));
+        a->src = src;
+        a->pan = pan;
+        a->rmax = -128;
+    }
+    if (a->n < 0xffff) a->n++;
+    a->rsum += rssi;
+    if (rssi > a->rmax) a->rmax = rssi;
+    a->lqi = lqi;
+    a->flags |= flag;
+    if (ieee) a->ieee = ieee;
+}
+
+static void agg_flush(void)
+{
+    for (int i = 0; i < s_nagg; i++) {
+        agg_t *a = &s_agg[i];
+        outf_enow("R,%u,%04x,%04x,%u,%d,%d,%u,%x,%" PRIx64, s_ch, a->src, a->pan, a->n,
+                  (int)(a->rsum / (int32_t)a->n), a->rmax, a->lqi, a->flags, a->ieee);
+    }
+    s_nagg = 0;
 }
 
 /* ------------------------------------------------- callbacks do radio */
@@ -173,6 +291,7 @@ static void process_frame(const rx_item_t *it)
     if (n < 3) return;
     s_frames++;
     s_frames_win++;
+    s_last_frame = esp_timer_get_time();
 
     uint16_t fcf = rd16(p);
     int ftype = fcf & 7;
@@ -216,20 +335,22 @@ static void process_frame(const rx_item_t *it)
         uint8_t b2 = p[i + 2];
         uint64_t ext = 0;
         if (proto == 0 && i + 11 <= n) ext = rd64(p + i + 3);
-        outf("B,%u,%d,%u,%04x,%04x,%d,%d,%d,%016" PRIx64,
-             it->ch, it->rssi, it->lqi, pan & 0xffff, src & 0xffff,
-             (b2 >> 2) & 1, (b2 >> 3) & 0xf, (b2 >> 7) & 1, ext);
+        outf_frame("B,%u,%d,%u,%04x,%04x,%d,%d,%d,%016" PRIx64,
+                   it->ch, it->rssi, it->lqi, pan & 0xffff, src & 0xffff,
+                   (b2 >> 2) & 1, (b2 >> 3) & 0xf, (b2 >> 7) & 1, ext);
+        if (src >= 0) agg_add(src, pan & 0xffff, it->rssi, it->lqi, 1, 0);
         return;
     }
 
     if (ftype == 3) {                           /* comando MAC */
         uint8_t cmd = (i < n) ? p[i] : 0xff;
         if (src < 0 && sm == 3) {
-            outf("C,%u,%d,%u,%04x,x%016" PRIx64 ",%04x,%02x",
-                 it->ch, it->rssi, it->lqi, pan & 0xffff, srcx, dst & 0xffff, cmd);
+            outf_frame("C,%u,%d,%u,%04x,x%016" PRIx64 ",%04x,%02x",
+                       it->ch, it->rssi, it->lqi, pan & 0xffff, srcx, dst & 0xffff, cmd);
         } else {
-            outf("C,%u,%d,%u,%04x,%04x,%04x,%02x",
-                 it->ch, it->rssi, it->lqi, pan & 0xffff, src & 0xffff, dst & 0xffff, cmd);
+            outf_frame("C,%u,%d,%u,%04x,%04x,%04x,%02x",
+                       it->ch, it->rssi, it->lqi, pan & 0xffff, src & 0xffff, dst & 0xffff, cmd);
+            if (src >= 0) agg_add(src, pan & 0xffff, it->rssi, it->lqi, 4, 0);
         }
         return;
     }
@@ -265,9 +386,10 @@ static void process_frame(const rx_item_t *it)
             }
         }
     }
-    outf("D,%u,%d,%u,%04x,%04x,%04x,%04x,%04x,%d,%d,%016" PRIx64,
-         it->ch, it->rssi, it->lqi, pan & 0xffff, src & 0xffff, dst & 0xffff,
-         nwksrc & 0xffff, nwkdst & 0xffff, radius, nft, ieee);
+    outf_frame("D,%u,%d,%u,%04x,%04x,%04x,%04x,%04x,%d,%d,%016" PRIx64,
+               it->ch, it->rssi, it->lqi, pan & 0xffff, src & 0xffff, dst & 0xffff,
+               nwksrc & 0xffff, nwkdst & 0xffff, radius, nft, ieee);
+    if (src >= 0) agg_add(src, pan & 0xffff, it->rssi, it->lqi, 2, nwksrc == src ? ieee : 0);
 }
 
 /* ---------------------------------------------------- acoes de radio */
@@ -311,24 +433,40 @@ static void set_antenna(bool external)
     gpio_set_level(RF_ANT_SEL, external ? 1 : 0);
 }
 
+/* ------------------------------------------------------------ ESP-NOW */
 static void enow_recv(const esp_now_recv_info_t *info, const uint8_t *data, int len)
 {
     s_enow_rx++;
     if (len < 6 || memcmp(data, ENOW_MAGIC, 3) != 0 || data[3] != 'C') return;
-    int seq = data[4];
-    if (seq == s_last_cmd_seq) return;          /* o Cardputer manda cada comando 2x */
-    s_last_cmd_seq = seq;
-    char cmd[48];
+    enow_cmd_t c;
+    c.seq = data[4];
+    c.dup = (c.seq == s_last_cmd_seq);       /* reenvio: so confirma de novo */
+    s_last_cmd_seq = c.seq;
     int n = len - 5;
-    if (n > (int)sizeof(cmd) - 1) n = sizeof(cmd) - 1;
-    memcpy(cmd, data + 5, n);
-    cmd[n] = 0;
-    xQueueSend(s_cmdq, cmd, 0);
+    if (n > (int)sizeof(c.txt) - 1) n = sizeof(c.txt) - 1;
+    memcpy(c.txt, data + 5, n);
+    c.txt[n] = 0;
+    s_last_enow_cmd = esp_timer_get_time();
+    xQueueSend(s_cmdq, &c, 0);
+}
+
+static void enow_apply_win(void)
+{
+    if (!s_enow_on) return;
+    if (s_win_int == 0) {
+        esp_now_set_wake_window(65535);
+        esp_wifi_connectionless_module_set_wake_interval(ESP_WIFI_CONNECTIONLESS_INTERVAL_DEFAULT_MODE);
+    } else {
+        esp_now_set_wake_window(s_win_len);
+        esp_wifi_connectionless_module_set_wake_interval(s_win_int);
+    }
 }
 
 #define ENOW_TRY(step, x) do { esp_err_t _e = (x); if (_e != ESP_OK) { \
-        s_enow_state = step; outf("ERR,ENOW %s %s", step, esp_err_to_name(_e)); return; } } while (0)
-static void enow_start(void)
+        s_enow_state = step; s_enow_err = true; \
+        outf("ERR,ENOW %s %s", step, esp_err_to_name(_e)); return; } } while (0)
+
+static void wifi_once(void)
 {
     esp_netif_init();
     esp_event_loop_create_default();
@@ -336,6 +474,13 @@ static void enow_start(void)
     ENOW_TRY("wifi_init", esp_wifi_init(&cfg));
     esp_wifi_set_storage(WIFI_STORAGE_RAM);
     ENOW_TRY("set_mode", esp_wifi_set_mode(WIFI_MODE_STA));
+    s_wifi_ready = true;
+}
+
+static void enow_up(void)
+{
+    if (s_enow_on || !s_wifi_ready) return;
+    s_enow_err = false;
     ENOW_TRY("wifi_start", esp_wifi_start());
 #if CONFIG_ESP_COEX_SW_COEXIST_ENABLE
     /* igual ao gateway Zigbee da Espressif: sem isso o 802.15.4 em RX continuo
@@ -345,26 +490,31 @@ static void enow_start(void)
 #else
     outf("ERR,ENOW coexistencia desligada no build");
 #endif
-    ENOW_TRY("set_channel", esp_wifi_set_channel(ENOW_CH, WIFI_SECOND_CHAN_NONE));
+    ENOW_TRY("set_channel", esp_wifi_set_channel(s_wch, WIFI_SECOND_CHAN_NONE));
     ENOW_TRY("now_init", esp_now_init());
     esp_now_register_recv_cb(enow_recv);
     esp_now_peer_info_t peer = {0};
     memcpy(peer.peer_addr, ENOW_BCAST, 6);
-    peer.channel = ENOW_CH;
+    peer.channel = 0;                /* 0 = canal atual: WCH nao precisa mexer no peer */
     peer.ifidx = WIFI_IF_STA;
     peer.encrypt = false;
     ENOW_TRY("add_peer", esp_now_add_peer(&peer));
+    xSemaphoreTake(s_enow_mx, portMAX_DELAY);
     memcpy(s_enow_buf, ENOW_MAGIC, 3);
     s_enow_buf[3] = 'L';
-    s_enow_state = "on";
+    s_enow_len = 0;
+    s_nagg = 0;
     s_enow_on = true;
+    xSemaphoreGive(s_enow_mx);
+    enow_apply_win();
+    s_enow_state = "on";
     uint8_t mac[6];
     esp_wifi_get_mac(WIFI_IF_STA, mac);
-    outf("OK,ENOW on canal %d mac %02x:%02x:%02x:%02x:%02x:%02x", ENOW_CH,
+    outf("OK,ENOW on canal %d mac %02x:%02x:%02x:%02x:%02x:%02x", s_wch,
          mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
 }
 
-static void enow_stop(void)
+static void enow_down(void)
 {
     if (!s_enow_on) return;
     xSemaphoreTake(s_enow_mx, portMAX_DELAY);
@@ -373,7 +523,21 @@ static void enow_stop(void)
     xSemaphoreGive(s_enow_mx);
     esp_now_deinit();
     esp_wifi_stop();
-    s_enow_state = "off (cabo)";
+    s_enow_state = "off";
+}
+
+static void enow_set_channel(uint8_t ch)
+{
+    if (ch == s_wch) return;
+    s_wch = ch;
+    if (!s_enow_on) return;
+    xSemaphoreTake(s_enow_mx, portMAX_DELAY);
+    enow_flush_locked();             /* o que estava na fila sai no canal antigo */
+    xSemaphoreGive(s_enow_mx);
+    vTaskDelay(pdMS_TO_TICKS(150));  /* tempo do Cardputer receber a confirmacao */
+    xSemaphoreTake(s_enow_mx, portMAX_DELAY);
+    esp_wifi_set_channel(ch, WIFI_SECOND_CHAN_NONE);
+    xSemaphoreGive(s_enow_mx);
 }
 
 static void enow_task(void *arg)
@@ -384,6 +548,46 @@ static void enow_task(void *arg)
         xSemaphoreTake(s_enow_mx, portMAX_DELAY);
         if (s_enow_on) enow_flush_locked();
         xSemaphoreGive(s_enow_mx);
+
+        /* Cardputer sumiu num canal != 1: volta para o canal de encontro */
+        int64_t now = esp_timer_get_time();
+        if (s_wch != 1 && now - s_last_enow_cmd > 12000000 && now - s_last_uart_cmd > 12000000) {
+            enow_set_channel(1);
+            outf("OK,WCH 1 (sem keepalive)");
+        }
+    }
+}
+
+/* ---------------------------------------------------------------- LED */
+static volatile bool s_led_en = true;
+static void led_set(bool on) { gpio_set_level(LED_PIN, on ? LED_ON : !LED_ON); }
+
+/* n piscadas de 100 ms (100 ms entre elas) no inicio de um ciclo de 2 s */
+static bool led_blinks(int64_t ms, int n)
+{
+    int t = ms % 2000;
+    return t < n * 200 && (t % 200) < 100;
+}
+
+static void led_task(void *arg)
+{
+    for (int k = 0; k < 3; k++) {    /* ligou */
+        led_set(true);  vTaskDelay(pdMS_TO_TICKS(80));
+        led_set(false); vTaskDelay(pdMS_TO_TICKS(120));
+    }
+    for (;;) {
+        vTaskDelay(pdMS_TO_TICKS(10));
+        int64_t now = esp_timer_get_time();
+        int64_t ms = now / 1000;
+        bool on;
+        if (!s_led_en) on = false;
+        else if (s_busy) on = (ms % 100) < 50;
+        else if (s_enow_err) on = led_blinks(ms, 5);
+        else if (now - s_last_frame > 5000000) on = (ms % 2000) < 1000;
+        else if (now - s_last_uart_cmd < 10000000) on = now - s_last_frame > 15000;
+        else if (s_enow_on && now - s_last_enow_cmd < 10000000) on = led_blinks(ms, 2);
+        else on = led_blinks(ms, 1);
+        led_set(on);
     }
 }
 
@@ -409,7 +613,28 @@ static void handle_cmd(char *line)
     } else if (!strncmp(line, "ECHO ", 5)) {
         s_echo = line[5] == '1'; outf("OK,ECHO %d", s_echo);
     } else if (!strcmp(line, "ENOW OFF")) {
-        enow_stop(); outf("OK,ENOW OFF");
+        enow_down(); outf("OK,ENOW OFF");
+    } else if (!strcmp(line, "ENOW ON")) {
+        enow_up();
+        if (!s_enow_on) outf("ERR,ENOW ON");
+    } else if (!strncmp(line, "ENOW WIN ", 9)) {
+        char *e;
+        long a = strtol(line + 9, &e, 10);
+        long b = strtol(e, NULL, 10);
+        if (a < 0 || a > 10000 || b < 0 || (a && (b < 10 || b > a))) { outf("ERR,ENOW WIN"); return; }
+        s_win_int = a;
+        s_win_len = b;
+        enow_apply_win();
+        outf("OK,ENOW WIN %u %u", s_win_int, s_win_len);
+    } else if (!strncmp(line, "WCH ", 4)) {
+        int ch = atoi(line + 4);
+        if (ch < 1 || ch > 13) { outf("ERR,WCH"); return; }
+        outf("OK,WCH %d", ch);
+        enow_set_channel(ch);
+    } else if (!strncmp(line, "LED ", 4)) {
+        s_led_en = line[4] == '1'; outf("OK,LED %d", s_led_en);
+    } else if (!strcmp(line, "KA")) {
+        /* keepalive: so atualiza o "ultimo sinal" */
     } else if (!strcmp(line, "PING")) {
         outf("OK,PONG " FW_VER);
     } else if (line[0]) {
@@ -420,16 +645,24 @@ static void handle_cmd(char *line)
 static void cmd_task(void *arg)
 {
     char line[48];
-    char qcmd[48];
+    enow_cmd_t qc;
     int pos = 0;
     uint8_t c;
     for (;;) {
-        if (xQueueReceive(s_cmdq, qcmd, 0) == pdTRUE) handle_cmd(qcmd);
+        if (xQueueReceive(s_cmdq, &qc, 0) == pdTRUE) {
+            enow_send_ack(qc.seq);           /* confirma antes de executar (survey demora) */
+            if (!qc.dup) handle_cmd(qc.txt);
+        }
         if (uart_read_bytes(LINK_UART, &c, 1, pdMS_TO_TICKS(20)) == 1) {
             if (c == '\n' || c == '\r') {
                 line[pos] = 0;
                 if (pos) {
-                    if (s_enow_on) enow_stop();     /* tem cabo: radio todo para o Zigbee */
+                    s_last_uart_cmd = esp_timer_get_time();
+                    if (!s_uart_seen) {
+                        s_uart_seen = true;
+                        /* tem cabo: radio todo para o Zigbee (o teste A/B religa com ENOW ON) */
+                        if (strncmp(line, "ENOW", 4) != 0 && strncmp(line, "WCH", 3) != 0) enow_down();
+                    }
                     handle_cmd(line);
                 }
                 pos = 0;
@@ -451,10 +684,11 @@ static void rx_task(void *arg)
         int64_t now = esp_timer_get_time();
         if (now - last_hb >= 1000000) {
             last_hb = now;
-            outf("H," FW_VER ",%u,%" PRIu32 ",%" PRIu32 ",%" PRIu32 ",%" PRIu32,
-                 s_ch, s_frames, s_drops, s_acks_win, s_frames_win);
-            outf("N,%s,%" PRIu32 ",%" PRIu32 ",%" PRIu32, s_enow_state,
-                 s_enow_tx, s_enow_txerr, s_enow_rx);
+            agg_flush();
+            outf("H," FW_VER ",%u,%" PRIu32 ",%" PRIu32 ",%" PRIu32 ",%" PRIu32 ",%u",
+                 s_ch, s_frames, s_drops, s_acks_win, s_frames_win, s_wch);
+            outf("N,%s,%" PRIu32 ",%" PRIu32 ",%" PRIu32 ",%u,%u,%u", s_enow_state,
+                 s_enow_tx, s_enow_txerr, s_enow_rx, s_wch, s_win_int, s_win_len);
             s_acks_win = 0;
             s_frames_win = 0;
         }
@@ -469,14 +703,15 @@ void app_main(void)
         nvs_flash_init();
     }
 
-    /* antena: liga o switch de RF e usa a ceramica */
+    /* antena: liga o switch de RF e usa a ceramica; LED apagado */
     gpio_config_t io = {
-        .pin_bit_mask = (1ULL << RF_SW_EN) | (1ULL << RF_ANT_SEL),
+        .pin_bit_mask = (1ULL << RF_SW_EN) | (1ULL << RF_ANT_SEL) | (1ULL << LED_PIN),
         .mode = GPIO_MODE_OUTPUT,
     };
     gpio_config(&io);
     gpio_set_level(RF_SW_EN, 0);
     set_antenna(false);
+    led_set(false);
 
     uart_config_t uc = {
         .baud_rate = LINK_BAUD,
@@ -491,19 +726,22 @@ void app_main(void)
     uart_set_pin(LINK_UART, LINK_TX, LINK_RX, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE);
 
     s_rxq = xQueueCreate(64, sizeof(rx_item_t));
-    s_cmdq = xQueueCreate(8, 48);
+    s_cmdq = xQueueCreate(8, sizeof(enow_cmd_t));
     s_enow_mx = xSemaphoreCreateMutex();
-    enow_start();
+    xTaskCreate(led_task, "led", 2048, NULL, 5, NULL);
+    wifi_once();
+    enow_up();
 
     esp_ieee802154_enable();
     esp_ieee802154_set_promiscuous(true);
     esp_ieee802154_set_rx_when_idle(true);
     esp_ieee802154_set_coordinator(false);
     radio_listen(s_ch);
+    s_last_frame = esp_timer_get_time();
 
     vTaskDelay(pdMS_TO_TICKS(1500));   /* da tempo do monitor serial abrir */
     outf("OK,BOOT ZigProbe " FW_VER);
     xTaskCreate(rx_task, "rx", 4096, NULL, 10, NULL);
-    xTaskCreate(cmd_task, "cmd", 3072, NULL, 9, NULL);
+    xTaskCreate(cmd_task, "cmd", 4096, NULL, 9, NULL);
     xTaskCreate(enow_task, "enow", 3072, NULL, 8, NULL);
 }

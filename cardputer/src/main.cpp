@@ -4,8 +4,10 @@
 //   LIVE   quem o Cardputer esta ouvindo agora, ordenado por RSSI
 //   WALK   digite o nome do local, ENTER captura 30 s e da a nota do ponto
 //   SURVEY energia por canal Zigbee (C6) + redes Wi-Fi por canal (S3)
+//   LINK   estado do link com o C6 (cabo/ESP-NOW) e teste A/B cabo x ESP-NOW
 //
-// Teclas na LIVE: b = beacon request, l = liga/desliga log bruto no SD
+// Teclas na LIVE: b = beacon request, l = liga/desliga log bruto no SD,
+//                 r = zera a lista, w = liga/desliga o monitor Wi-Fi
 //
 // Arquivos no SD (/zigbee):
 //   devices.csv        mapa ieee/nwk -> nome (gerado do Zigbee2MQTT)
@@ -13,6 +15,7 @@
 //   walk_summary.csv   uma linha por ponto medido
 //   walk_detail.csv    cada dispositivo ouvido em cada ponto
 //   raw_<sessao>.csv   log bruto (opcional)
+//   ab_test.csv        resultado do teste A/B
 
 #include <M5Cardputer.h>
 #include <SD.h>
@@ -25,7 +28,7 @@
 #include <esp_wifi.h>
 #include "freertos/stream_buffer.h"
 
-#define APP_VER "0.2.1"
+#define APP_VER "0.3.0"
 
 // ---------------------------------------------------------------- config
 static uint8_t  g_channel = 25;
@@ -50,16 +53,31 @@ static bool g_linkOk = false;
 // ESP-NOW. O protocolo de linhas e o mesmo nos dois casos.
 enum Transport { T_NONE, T_UART, T_ENOW };
 static Transport g_transport = T_NONE;
-static const uint8_t ENOW_MAGIC[3] = {'Z', 'F', '1'};
+// ESP-NOW: o encontro e no canal Wi-Fi 1; depois os dois vao para o canal que
+// o monitor Wi-Fi mede (13 para Zigbee 25), assim o Cardputer continua medindo
+// o Wi-Fi no modo sem fio. Pacotes "ZF2": 'L' seq16 linhas do C6, 'C' seq8
+// comando (reenviado ate chegar o 'A' seq8 de confirmacao).
+static const uint8_t ENOW_MAGIC[3] = {'Z', 'F', '2'};
 static const uint8_t ENOW_BCAST[6] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
-static const int ENOW_CH = 1;   // longe do Zigbee 25 (2475 MHz) para nao poluir a medicao
+static const int ENOW_MEET_CH = 1;
 static StreamBufferHandle_t g_enowRx = nullptr;
 static bool g_enowOn = false;
-static uint8_t g_enowSeq = 0;
-static volatile uint32_t g_enowPk = 0;
-static volatile uint32_t g_enowAny = 0;
+static int g_enowCh = ENOW_MEET_CH;
+static volatile uint32_t g_enowPk = 0;      // pacotes 'L' do C6
+static volatile uint32_t g_enowAny = 0;     // qualquer pacote ESP-NOW
+static volatile uint32_t g_enowLost = 0;    // buracos na sequencia do C6
+static volatile uint32_t g_enowOvf = 0;     // buffer cheio no Cardputer
+static volatile uint16_t g_enowLastSeq = 0;
+static volatile bool g_enowSeqReset = true;
+static volatile int g_ackSeq = -1;
+static uint8_t g_c6mac[6];
+static volatile bool g_c6macOk = false;
 static uint32_t g_lastHb = 0;
 static String g_probeVer = "?";
+static int g_c6Wch = 0;                     // canal Wi-Fi que o C6 diz estar usando
+static String g_nState = "?";
+static uint32_t g_nTx = 0, g_nTxErr = 0;
+static int g_nWinInt = -1, g_nWinLen = -1;
 static uint32_t g_fps = 0, g_aps = 0, g_framesTotal = 0;
 static uint32_t g_session = 1, g_point = 0;
 static bool g_rawLog = false;
@@ -140,7 +158,7 @@ static bool isRouterish(const Heard &h) {
 
 static bool g_walking = false;
 
-static void addSample(uint16_t a, int rssi, int lqi) {
+static void addSample(uint16_t a, int rssi, int lqi, int n = 1) {
   if (a == 0xffff || a == 0xfffe) return;
   Heard *h = heard(a);
   if (!h) return;
@@ -149,7 +167,7 @@ static void addSample(uint16_t a, int rssi, int lqi) {
   if (h->rn < RS) h->rn++;
   h->lqi = lqi;
   h->last = millis();
-  h->cnt++;
+  h->cnt += n;
   if (g_walking && h->wn < WS) h->w[h->wn++] = rssi;
 }
 
@@ -166,9 +184,19 @@ static int      g_wifiMonCh = 13;
 static bool     g_wifiMonOn = false;
 static uint32_t g_wifiAccPps = 0, g_wifiAccN = 0;   // media durante o walk
 static int      g_wifiAccMax = -127;
+static volatile uint32_t g_wOwn = 0;        // pacotes do proprio C6 (ignorados)
+static bool     g_monUserOff = false;       // tecla w
+static bool     g_monDisabled = false;      // conflito com o ESP-NOW detectado
+static int      g_monConflicts = 0;
+static uint32_t g_monStartT = 0;
 
 static void IRAM_ATTR wifiSniffCb(void *buf, wifi_promiscuous_pkt_type_t type) {
   const wifi_promiscuous_pkt_t *p = (const wifi_promiscuous_pkt_t *)buf;
+  // o ESP-NOW do C6 esta no mesmo canal: nao conta como interferencia
+  if (g_c6macOk && p->rx_ctrl.sig_len >= 16 && memcmp(p->payload + 10, g_c6mac, 6) == 0) {
+    g_wOwn++;
+    return;
+  }
   g_wPk++;
   g_wBy += p->rx_ctrl.sig_len;
   if (p->rx_ctrl.rssi > g_wMax) g_wMax = p->rx_ctrl.rssi;
@@ -181,8 +209,11 @@ static int wifiChForZigbee(int zch) {
 }
 
 static void wifiMonStart() {
-  if (g_transport == T_ENOW) return;
-  g_wifiMonCh = wifiChForZigbee(g_channel);
+  if (g_skipWifi || g_monUserOff || g_monDisabled || g_wifiMonOn) return;
+  int target = wifiChForZigbee(g_channel);
+  // no modo sem fio o S3 so mede se o ESP-NOW ja estiver no canal monitorado
+  if (g_transport == T_ENOW && g_enowCh != target) return;
+  g_wifiMonCh = target;
   WiFi.mode(WIFI_STA);
   WiFi.disconnect();
   wifi_promiscuous_filter_t flt = {.filter_mask = WIFI_PROMIS_FILTER_MASK_ALL};
@@ -191,6 +222,7 @@ static void wifiMonStart() {
   esp_wifi_set_promiscuous(true);
   esp_wifi_set_channel(g_wifiMonCh, WIFI_SECOND_CHAN_NONE);
   g_wifiMonOn = true;
+  g_monStartT = millis();
 }
 
 static void wifiMonStop() {
@@ -291,27 +323,42 @@ static void beep(int f = 2000, int ms = 60) { M5Cardputer.Speaker.tone(f, ms); }
 // ----------------------------------------------------------- link com C6
 static void enowRecv(const esp_now_recv_info_t *info, const uint8_t *data, int len) {
   g_enowAny++;
-  if (len < 5 || memcmp(data, ENOW_MAGIC, 3) != 0 || data[3] != 'L') return;
+  if (len < 5 || memcmp(data, ENOW_MAGIC, 3) != 0) return;
+  if (data[3] == 'A') { g_ackSeq = data[4]; return; }
+  if (data[3] != 'L' || len < 7) return;
+  if (!g_c6macOk) { memcpy(g_c6mac, info->src_addr, 6); g_c6macOk = true; }
+  uint16_t seq = data[4] | (data[5] << 8);
+  if (g_enowSeqReset) g_enowSeqReset = false;
+  else {
+    uint16_t gap = seq - g_enowLastSeq;
+    if (gap >= 1 && gap < 500) g_enowLost += gap - 1;   // gap enorme = C6 reiniciou
+  }
+  g_enowLastSeq = seq;
   g_enowPk++;
-  if (g_enowRx) xStreamBufferSend(g_enowRx, data + 4, len - 4, 0);
+  if (g_enowRx && xStreamBufferSend(g_enowRx, data + 6, len - 6, 0) < (size_t)(len - 6)) g_enowOvf++;
 }
 
-static bool enowStart() {
-  if (g_enowOn) return true;
+static void enowSetCh(int ch) {
+  g_enowCh = ch;
+  esp_wifi_set_channel(ch, WIFI_SECOND_CHAN_NONE);
+}
+
+static bool enowStart(int ch) {
   if (!g_enowRx) g_enowRx = xStreamBufferCreate(8192, 1);
-  WiFi.mode(WIFI_STA);
-  WiFi.disconnect();
-  esp_wifi_set_promiscuous(false);
-  esp_wifi_set_channel(ENOW_CH, WIFI_SECOND_CHAN_NONE);
-  if (esp_now_init() != ESP_OK) return false;
-  esp_now_register_recv_cb(enowRecv);
-  esp_now_peer_info_t peer = {};
-  memcpy(peer.peer_addr, ENOW_BCAST, 6);
-  peer.channel = ENOW_CH;
-  peer.ifidx = WIFI_IF_STA;
-  peer.encrypt = false;
-  esp_now_add_peer(&peer);
-  g_enowOn = true;
+  if (!g_enowOn) {
+    WiFi.mode(WIFI_STA);
+    WiFi.disconnect();
+    if (esp_now_init() != ESP_OK) return false;
+    esp_now_register_recv_cb(enowRecv);
+    esp_now_peer_info_t peer = {};
+    memcpy(peer.peer_addr, ENOW_BCAST, 6);
+    peer.channel = 0;   // 0 = canal atual
+    peer.ifidx = WIFI_IF_STA;
+    peer.encrypt = false;
+    esp_now_add_peer(&peer);
+    g_enowOn = true;
+  }
+  enowSetCh(ch);
   return true;
 }
 
@@ -322,18 +369,64 @@ static void enowStop() {
   g_enowOn = false;
 }
 
+// ---- comandos por ESP-NOW: um por vez, reenviado a cada 70 ms ate o 'A'
+static std::vector<String> g_cmdQ;
+static String g_cmdCur;
+static bool g_cmdBusy = false;
+static uint8_t g_cmdSeq = 0;
+static uint32_t g_cmdT0 = 0, g_cmdTx = 0;
+static uint32_t g_cmdOk = 0, g_cmdFail = 0, g_cmdRtt = 0;
+static bool g_wchDone = false;
+
+static void enowSendCur() {
+  uint8_t b[64];
+  memcpy(b, ENOW_MAGIC, 3);
+  b[3] = 'C';
+  b[4] = g_cmdSeq;
+  size_t n = std::min<size_t>(g_cmdCur.length(), sizeof(b) - 5);
+  memcpy(b + 5, g_cmdCur.c_str(), n);
+  esp_now_send(ENOW_BCAST, b, 5 + n);
+}
+
+static void onCmdDone(bool ok) {
+  if (g_cmdCur.startsWith("WCH")) g_wchDone = true;
+  if (!ok && g_cmdCur != "KA") setStatus("C6 nao confirmou: " + g_cmdCur);
+}
+
+static void enowCmdTick() {
+  if (!g_enowOn) return;
+  uint32_t now = millis();
+  if (g_cmdBusy) {
+    if (g_ackSeq == g_cmdSeq) {
+      g_cmdBusy = false;
+      g_cmdOk++;
+      g_cmdRtt = now - g_cmdT0;
+      onCmdDone(true);
+    } else if (now - g_cmdT0 > 4000) {
+      g_cmdBusy = false;
+      g_cmdFail++;
+      onCmdDone(false);
+    } else if (now - g_cmdTx >= 70) {
+      enowSendCur();
+      g_cmdTx = now;
+    }
+  }
+  if (!g_cmdBusy && !g_cmdQ.empty()) {
+    g_cmdCur = g_cmdQ.front();
+    g_cmdQ.erase(g_cmdQ.begin());
+    g_cmdSeq++;
+    enowSendCur();
+    g_cmdT0 = g_cmdTx = now;
+    g_cmdBusy = true;
+  }
+}
+
 static void linkSend(const char *cmd) {
   if (g_transport == T_ENOW) {
-    // magic + 'C' + seq + texto; enviado 2x (broadcast nao tem retry), o C6 descarta repetidos pelo seq
-    uint8_t b[64];
-    memcpy(b, ENOW_MAGIC, 3);
-    b[3] = 'C';
-    b[4] = ++g_enowSeq;
-    size_t n = strnlen(cmd, sizeof(b) - 5);
-    memcpy(b + 5, cmd, n);
-    esp_now_send(ENOW_BCAST, b, 5 + n);
-    delay(4);
-    esp_now_send(ENOW_BCAST, b, 5 + n);
+    bool ka = !strcmp(cmd, "KA");
+    if (ka && (g_cmdBusy || !g_cmdQ.empty())) return;   // qualquer comando ja serve de keepalive
+    if (g_cmdQ.size() < 8) g_cmdQ.push_back(cmd);
+    enowCmdTick();
     return;
   }
   Link.print(cmd);
@@ -387,9 +480,13 @@ static bool tryLink(int rx, int tx) {
 static void findProbe() {
   // header traseiro (G13/G15) nas duas orientacoes, depois Grove (G1/G2)
   const int pairs[][2] = {{15, 13}, {13, 15}, {1, 2}, {2, 1}};
-  bool enow = enowStart();
+  const int target = wifiChForZigbee(g_channel);
+  bool enow = enowStart(ENOW_MEET_CH);
+  int k = 0;
   for (int round = 0; !g_linkOk; round++) {
     for (auto &p : pairs) {
+      // o C6 pode ter ficado no canal de trabalho (Cardputer reiniciou): alterna
+      if (enow) enowSetCh((k++ % 2) ? target : ENOW_MEET_CH);
       canvas.fillSprite(TFT_BLACK);
       canvas.setTextColor(TFT_CYAN);
       canvas.setCursor(4, 4);
@@ -397,7 +494,7 @@ static void findProbe() {
       canvas.setTextColor(TFT_WHITE);
       canvas.printf(" Procurando ZigProbe (C6)...\n\n");
       canvas.printf(" cabo: RX=G%d TX=G%d\n", p[0], p[1]);
-      canvas.printf(" ESP-NOW: %s (canal %d)\n", enow ? "ouvindo" : "ERRO", ENOW_CH);
+      canvas.printf(" ESP-NOW: %s (canal %d)\n", enow ? "ouvindo" : "ERRO", g_enowCh);
       canvas.printf("   pacotes: %lu  do C6: %lu\n\n", (unsigned long)g_enowAny, (unsigned long)g_enowPk);
       canvas.setTextColor(TFT_DARKGREY);
       canvas.printf(" C6 D6(TX) -> RX do Cardputer\n C6 D7(RX) <- TX do Cardputer\n GND comum, 3V3 ou 5V\n");
@@ -416,6 +513,7 @@ static void findProbe() {
       if (enow && enowHeard()) {
         g_linkOk = true;
         g_transport = T_ENOW;
+        g_lastHb = millis();
         Link.end();
         break;
       }
@@ -436,6 +534,7 @@ static int splitCsv(char *s, char **f, int maxf) {
   return n;
 }
 
+static void abOnHeartbeat(uint32_t fps);
 static void handleLine(char *line) {
   if (g_rawLog && g_rawFile) {
     g_rawFile.print(millis());
@@ -443,14 +542,38 @@ static void handleLine(char *line) {
     g_rawFile.println(line);
   }
   char *f[14];
+  if (!line[0]) return;
   int n = splitCsv(line, f, 14);
   char t = f[0][0];
   if (t == 'H' && n >= 7) {
     g_probeVer = f[1];
     g_aps = atoi(f[5]);
     g_fps = atoi(f[6]);
+    if (n >= 8) g_c6Wch = atoi(f[7]);
     g_framesTotal += g_fps;
     g_lastHb = millis();
+    abOnHeartbeat(g_fps);
+  } else if (t == 'N' && n >= 5) {
+    g_nState = f[1];
+    g_nTx = strtoul(f[2], nullptr, 10);
+    g_nTxErr = strtoul(f[3], nullptr, 10);
+    if (n >= 8) { g_nWinInt = atoi(f[6]); g_nWinLen = atoi(f[7]); }
+  } else if (t == 'R' && n >= 10) {
+    // resumo de 1 s por origem (modo ESP-NOW)
+    uint16_t src = strtoul(f[2], nullptr, 16);
+    uint16_t pan = strtoul(f[3], nullptr, 16);
+    int cnt = atoi(f[4]);
+    int fl = strtoul(f[8], nullptr, 16);
+    if (pan != g_pan && !((fl & 4) && pan == 0xffff)) return;
+    addSample(src, atoi(f[5]), atoi(f[7]), cnt > 0 ? cnt : 1);
+    Heard *h = heard(src);
+    if (!h) return;
+    if (fl & 1) h->beacon = true;
+    uint64_t ieee = strtoull(f[9], nullptr, 16);
+    if (ieee && h->reg < 0) {
+      int r = regByIeee(ieee);
+      if (r >= 0) h->reg = r;
+    }
   } else if (t == 'D' && n >= 12) {
     uint16_t pan = strtoul(f[4], nullptr, 16);
     if (pan != g_pan) return;
@@ -506,6 +629,12 @@ static void pollLink() {
   }
   int budget = 4000;
   while (Link.available() && budget--) feedChar(Link.read());
+  // teste A/B no cabo: o ESP-NOW so e contado (no callback), o texto e descartado
+  if (g_enowOn && g_enowRx) {
+    uint8_t tmp[256];
+    int guard = 16;
+    while (guard-- && xStreamBufferReceive(g_enowRx, tmp, sizeof(tmp), 0) > 0) {}
+  }
 }
 
 static void feedChar(char c) {
@@ -528,7 +657,7 @@ static uint16_t rssiColor(int r) {
   return TFT_RED;
 }
 
-enum Screen { SCR_LIVE, SCR_WALK, SCR_SURVEY, SCR_N };
+enum Screen { SCR_LIVE, SCR_WALK, SCR_SURVEY, SCR_LINK, SCR_N };
 static Screen g_scr = SCR_LIVE;
 
 static void drawHeader(const char *title) {
@@ -542,7 +671,9 @@ static void drawHeader(const char *title) {
   canvas.printf("ch%d %3luf/s", g_channel, (unsigned long)g_fps);
   canvas.setCursor(150, 2);
   canvas.setTextColor(alive ? TFT_GREEN : TFT_RED);
-  canvas.print(alive ? (g_transport == T_ENOW ? "C6 ENOW" : "C6 cabo") : "C6 --");
+  if (!alive) canvas.print("C6 --");
+  else if (g_transport == T_ENOW) canvas.printf("ENOW%d", g_enowCh);
+  else canvas.print("C6 cabo");
   if (g_rawLog) {
     canvas.setTextColor(TFT_RED);
     canvas.setCursor(190, 2);
@@ -588,7 +719,7 @@ static void drawLive() {
     canvas.printf("WiFi%d %lup/s %d", g_wifiMonCh, (unsigned long)g_wifiPps, g_wifiMaxRssi);
   } else {
     canvas.setTextColor(TFT_DARKGREY);
-    canvas.print("WiFi mon: off");
+    canvas.print(g_monUserOff ? "WiFi: off (w)" : g_monDisabled ? "WiFi: conflito" : "WiFi mon: off");
   }
   char buf[24];
   int y = 26;
@@ -609,7 +740,7 @@ static void drawLive() {
     canvas.setCursor(210, y);
     canvas.printf("%2lus", (unsigned long)((now - h.last) / 1000));
   }
-  drawFooter("TAB tela  b beacon  l log  r reset");
+  drawFooter("TAB tela b beacon l log r reset w wifi");
 }
 
 // ---------------------------------------------------------------- walk
@@ -814,8 +945,8 @@ static void wifiScan() {
     }
   }
   WiFi.scanDelete();
-  if (g_transport == T_ENOW) esp_wifi_set_channel(ENOW_CH, WIFI_SECOND_CHAN_NONE);
-  else wifiMonStart();
+  if (g_enowOn) enowSetCh(g_enowCh);
+  wifiMonStart();
 }
 
 // Wi-Fi que encosta no canal Zigbee (20 MHz de largura)
@@ -837,7 +968,8 @@ static void runSurvey() {
   for (int c = 0; c < 27; c++) g_ed[c] = g_edAvg[c] = -128;
   linkSend("SURVEY");
   uint32_t t0 = millis();
-  while (g_surveyBusy && millis() - t0 < 8000) {
+  while (g_surveyBusy && millis() - t0 < 12000) {   // no ESP-NOW o comando espera a janela do C6
+    enowCmdTick();
     pollLink();
     delay(5);
   }
@@ -900,6 +1032,256 @@ static void drawSurvey() {
   drawFooter("roxo = APs Wi-Fi  ENTER refaz");
 }
 
+// ------------------------------------------------- ESP-NOW: canal e link
+// Depois do encontro no canal 1 o Cardputer pede WCH <canal monitorado>.
+// Se o C6 sumir, alterna 1 <-> canal de trabalho ate ouvir de novo.
+// Duas falhas seguidas de migracao: fica no canal 1 (sem monitor Wi-Fi).
+enum EnState { EN_HUNT, EN_MIG, EN_VERIFY, EN_OK, EN_STAY1 };
+static EnState g_enState = EN_HUNT;
+static uint32_t g_enT = 0, g_enHop = 0;
+static int g_migFails = 0;
+
+static const char *enStateName() {
+  switch (g_enState) {
+    case EN_HUNT: return "procurando";
+    case EN_MIG: return "pedindo canal";
+    case EN_VERIFY: return "conferindo";
+    case EN_OK: return "ok";
+    default: return "preso no canal 1";
+  }
+}
+
+static bool hbSince(uint32_t t) { return (int32_t)(g_lastHb - t) > 0; }
+
+static void enowLinkTick() {
+  if (g_transport != T_ENOW) return;
+  uint32_t now = millis();
+  int target = wifiChForZigbee(g_channel);
+  switch (g_enState) {
+    case EN_OK:
+    case EN_STAY1:
+      if (now - g_lastHb > 6000) {
+        // perdeu o C6 logo depois de ligar o monitor: provavel conflito promiscuo x ESP-NOW
+        if (g_wifiMonOn && now - g_monStartT < 15000 && ++g_monConflicts >= 2) {
+          g_monDisabled = true;
+          setStatus("monitor Wi-Fi desligado (conflito c/ ESP-NOW)", 5000);
+        } else {
+          setStatus("C6 sumiu, procurando...", 3000);
+        }
+        wifiMonStop();
+        g_enState = EN_HUNT;
+        g_enT = g_enHop = now;
+      }
+      break;
+    case EN_HUNT:
+      if (hbSince(g_enT)) {
+        if (g_enowCh == target) {
+          g_enState = EN_OK;
+          wifiMonStart();
+        } else if (g_migFails >= 2) {
+          g_enState = EN_STAY1;
+        } else {
+          g_wchDone = false;
+          char c[12];
+          snprintf(c, sizeof(c), "WCH %d", target);
+          linkSend(c);
+          g_enState = EN_MIG;
+          g_enT = now;
+        }
+      } else if (now - g_enHop > 2000) {
+        enowSetCh(g_enowCh == ENOW_MEET_CH ? target : ENOW_MEET_CH);
+        g_enT = g_enHop = now;
+      }
+      break;
+    case EN_MIG:
+      // confirmado (ou desistiu de esperar a confirmacao): vai para o canal novo e confere
+      if (g_wchDone || now - g_enT > 6000) {
+        enowSetCh(target);
+        g_enState = EN_VERIFY;
+        g_enT = now;
+      }
+      break;
+    case EN_VERIFY:
+      if (hbSince(g_enT)) {
+        g_enState = EN_OK;
+        g_migFails = 0;
+        wifiMonStart();
+        setStatus(String("ESP-NOW no canal ") + target, 2500);
+      } else if (now - g_enT > 5000) {
+        g_migFails++;
+        enowSetCh(ENOW_MEET_CH);
+        g_enState = EN_HUNT;
+        g_enT = g_enHop = now;
+        setStatus("C6 nao veio p/ o canal novo", 3000);
+      }
+      break;
+  }
+}
+
+// ------------------------------------------------- teste A/B cabo x ESP-NOW
+// Com o cabo ligado: A = ESP-NOW desligado no C6 (referencia), B = ESP-NOW
+// ligado com a janela escolhida. A,B,A,B de 12 s, mede os ultimos 9 s de cada.
+//   captura: quadros Zigbee/s que o C6 conta em B comparado com A
+//   ESP-NOW: pacotes que faltaram na sequencia recebida pelo Cardputer
+static const struct { int i, w; const char *name; } WIN_PRESETS[] = {
+  {2000, 150, "2000/150 (padrao)"}, {1000, 100, "1000/100"}, {0, 0, "sempre acordado"}};
+static int g_winPreset = 0;
+static const uint32_t AB_PHASE_MS = 12000, AB_SETTLE_MS = 3000;
+struct AbTest {
+  bool active, have;
+  int phase;
+  uint32_t t0;
+  uint32_t fpsSum[2], fpsN[2];
+  uint32_t pk0, lost0, enRx, enLost;
+  bool measuring;
+  float cap, enLoss, tot;
+};
+static AbTest g_ab;
+
+static void abOnHeartbeat(uint32_t fps) {
+  if (!g_ab.active || !g_ab.measuring) return;
+  int k = g_ab.phase % 2;
+  g_ab.fpsSum[k] += fps;
+  g_ab.fpsN[k]++;
+}
+
+static void abPhase(int k) {
+  g_ab.phase = k;
+  g_ab.t0 = millis();
+  g_ab.measuring = false;
+  linkSend(k % 2 ? "ENOW ON" : "ENOW OFF");
+}
+
+static void abStart() {
+  if (g_transport != T_UART) { setStatus("A/B so com o cabo ligado"); return; }
+  int target = wifiChForZigbee(g_channel);
+  if (!enowStart(target)) { setStatus("ESP-NOW nao iniciou"); return; }
+  memset(&g_ab, 0, sizeof(g_ab));
+  g_ab.active = true;
+  char c[24];
+  snprintf(c, sizeof(c), "WCH %d", target);
+  linkSend(c);
+  snprintf(c, sizeof(c), "ENOW WIN %d %d", WIN_PRESETS[g_winPreset].i, WIN_PRESETS[g_winPreset].w);
+  linkSend(c);
+  abPhase(0);
+  beep(1800, 60);
+}
+
+static void abStop(bool done) {
+  g_ab.active = false;
+  linkSend("ENOW OFF");
+  enowStop();
+  if (!done) { setStatus("A/B cancelado"); return; }
+  float fa = g_ab.fpsN[0] ? (float)g_ab.fpsSum[0] / g_ab.fpsN[0] : 0;
+  float fb = g_ab.fpsN[1] ? (float)g_ab.fpsSum[1] / g_ab.fpsN[1] : 0;
+  g_ab.cap = fa > 0 ? std::max(0.0f, 1.0f - fb / fa) : 0;
+  uint32_t tot = g_ab.enRx + g_ab.enLost;
+  g_ab.enLoss = tot ? (float)g_ab.enLost / tot : (g_ab.fpsN[1] ? 1.0f : 0);
+  g_ab.tot = 1.0f - (1.0f - g_ab.cap) * (1.0f - g_ab.enLoss);
+  g_ab.have = true;
+  if (g_sdOk) {
+    appendLine("/zigbee/ab_test.csv",
+               "session,ms,zb_ch,wifi_ch,win_int,win_len,fps_cabo,fps_enow,perda_captura,"
+               "enow_rx,enow_perdidos,perda_enow,perda_total",
+               String(g_session) + "," + millis() + "," + g_channel + "," + g_enowCh + "," +
+                   WIN_PRESETS[g_winPreset].i + "," + WIN_PRESETS[g_winPreset].w + "," +
+                   String(fa, 1) + "," + String(fb, 1) + "," + String(g_ab.cap * 100, 1) + "," +
+                   g_ab.enRx + "," + g_ab.enLost + "," + String(g_ab.enLoss * 100, 1) + "," +
+                   String(g_ab.tot * 100, 1));
+  }
+  if (g_ab.tot < 0.05f) { beep(2400, 80); delay(90); beep(3000, 120); }
+  else beep(700, 300);
+}
+
+static void abTick() {
+  if (!g_ab.active) return;
+  uint32_t el = millis() - g_ab.t0;
+  bool b = g_ab.phase % 2;
+  if (!g_ab.measuring && el >= AB_SETTLE_MS) {
+    g_ab.measuring = true;
+    if (b) { g_enowSeqReset = true; g_ab.pk0 = g_enowPk; g_ab.lost0 = g_enowLost; }
+  }
+  if (el >= AB_PHASE_MS) {
+    if (b) { g_ab.enRx += g_enowPk - g_ab.pk0; g_ab.enLost += g_enowLost - g_ab.lost0; }
+    if (g_ab.phase >= 3) abStop(true);
+    else abPhase(g_ab.phase + 1);
+  }
+}
+
+static void drawLink() {
+  drawHeader("LINK");
+  int target = wifiChForZigbee(g_channel);
+  canvas.setTextColor(TFT_WHITE);
+  canvas.setCursor(3, 15);
+  if (g_transport == T_ENOW)
+    canvas.printf("ESP-NOW canal %d: %s", g_enowCh, enStateName());
+  else
+    canvas.printf("Cabo RX=G%d TX=G%d", g_linkRx, g_linkTx);
+  canvas.setTextColor(TFT_LIGHTGREY);
+  canvas.setCursor(3, 25);
+  canvas.printf("C6 v%s  Zigbee ch%d  WiFi ch%d", g_probeVer.c_str(), g_channel, g_c6Wch);
+  canvas.setCursor(3, 35);
+  canvas.printf("C6 enow %s tx %lu err %lu", g_nState.c_str(), (unsigned long)g_nTx, (unsigned long)g_nTxErr);
+  uint32_t tot = g_enowPk + g_enowLost;
+  canvas.setCursor(3, 45);
+  canvas.printf("rx %lu perd %lu (%.1f%%) cheio %lu", (unsigned long)g_enowPk, (unsigned long)g_enowLost,
+                tot ? 100.0f * g_enowLost / tot : 0.0f, (unsigned long)g_enowOvf);
+  canvas.setCursor(3, 55);
+  canvas.printf("cmds ok %lu falha %lu ultimo %lums", (unsigned long)g_cmdOk, (unsigned long)g_cmdFail,
+                (unsigned long)g_cmdRtt);
+  canvas.setCursor(3, 65);
+  canvas.printf("monitor WiFi%d %s  pac. do C6: %lu", target,
+                g_wifiMonOn ? "on" : g_monUserOff ? "off(w)" : g_monDisabled ? "conflito" : "off",
+                (unsigned long)g_wOwn);
+  canvas.setCursor(3, 75);
+  canvas.setTextColor(TFT_CYAN);
+  canvas.printf("janela C6: %s", WIN_PRESETS[g_winPreset].name);
+  if (g_nWinInt >= 0) {
+    canvas.setTextColor(TFT_DARKGREY);
+    canvas.printf(" [%d/%d]", g_nWinInt, g_nWinLen);
+  }
+
+  canvas.setCursor(3, 88);
+  if (g_ab.active) {
+    uint32_t el = millis() - g_ab.t0;
+    canvas.setTextColor(TFT_YELLOW);
+    canvas.printf("A/B fase %d/4: %s  %lus", g_ab.phase + 1, g_ab.phase % 2 ? "ESP-NOW" : "so cabo",
+                  (unsigned long)((AB_PHASE_MS - std::min(el, AB_PHASE_MS)) / 1000));
+    canvas.setCursor(3, 98);
+    canvas.setTextColor(TFT_LIGHTGREY);
+    canvas.printf("quadros/s agora: %lu", (unsigned long)g_fps);
+    drawFooter("teste A/B... DEL cancela");
+    return;
+  }
+  if (g_ab.have) {
+    float fa = g_ab.fpsN[0] ? (float)g_ab.fpsSum[0] / g_ab.fpsN[0] : 0;
+    float fb = g_ab.fpsN[1] ? (float)g_ab.fpsSum[1] / g_ab.fpsN[1] : 0;
+    canvas.setTextColor(TFT_LIGHTGREY);
+    canvas.printf("A/B: %.1f q/s cabo x %.1f q/s ENOW", fa, fb);
+    canvas.setCursor(3, 98);
+    canvas.printf("captura -%.1f%%  ESP-NOW -%.1f%%", g_ab.cap * 100, g_ab.enLoss * 100);
+    canvas.setCursor(3, 108);
+    canvas.setTextColor(g_ab.tot < 0.05f ? TFT_GREEN : TFT_ORANGE);
+    canvas.printf("perda total %.1f%% %s", g_ab.tot * 100, g_ab.tot < 0.05f ? "OK (meta <5%)" : "ACIMA DA META");
+  } else {
+    canvas.setTextColor(TFT_DARKGREY);
+    canvas.print("Teste A/B: com o cabo ligado, ENTER.\nCompara cabo x ESP-NOW (48 s).");
+  }
+  drawFooter(g_transport == T_UART ? "ENTER A/B  j janela  w wifi" : "j janela  w monitor wifi");
+}
+
+static void sendWinPreset() {
+  char c[24];
+  snprintf(c, sizeof(c), "ENOW WIN %d %d", WIN_PRESETS[g_winPreset].i, WIN_PRESETS[g_winPreset].w);
+  if (g_transport == T_ENOW) linkSend(c);
+}
+
+static void toggleMon() {
+  g_monUserOff = !g_monUserOff;
+  if (g_monUserOff) { wifiMonStop(); setStatus("monitor Wi-Fi desligado"); }
+  else { g_monDisabled = false; g_monConflicts = 0; wifiMonStart(); setStatus("monitor Wi-Fi ligado"); }
+}
+
 // ---------------------------------------------------------------- input
 static void toggleRaw() {
   if (!g_sdOk) { setStatus("sem SD"); return; }
@@ -919,7 +1301,7 @@ static void handleKeys() {
   if (!M5Cardputer.Keyboard.isChange() || !M5Cardputer.Keyboard.isPressed()) return;
   Keyboard_Class::KeysState ks = M5Cardputer.Keyboard.keysState();
   if (ks.tab) {
-    if (g_ws == W_CAPTURE) return;
+    if (g_ws == W_CAPTURE || g_ab.active) return;
     g_scr = (Screen)((g_scr + 1) % SCR_N);
     beep(1500, 20);
     return;
@@ -940,10 +1322,23 @@ static void handleKeys() {
     if (ks.enter && !g_surveyBusy) runSurvey();
     return;
   }
+  if (g_scr == SCR_LINK) {
+    if (g_ab.active) { if (ks.del) abStop(false); return; }
+    if (ks.enter) abStart();
+    for (char c : ks.word) {
+      if (c == 'j') {
+        g_winPreset = (g_winPreset + 1) % 3;
+        sendWinPreset();
+        setStatus(String("janela ") + WIN_PRESETS[g_winPreset].name);
+      } else if (c == 'w') toggleMon();
+    }
+    return;
+  }
   for (char c : ks.word) {
     if (c == 'b') { linkSend("BEACON"); setStatus("beacon request enviado"); }
     else if (c == 'l') toggleRaw();
     else if (c == 'r') { g_nh = 0; setStatus("lista zerada"); }
+    else if (c == 'w') toggleMon();
   }
 }
 
@@ -977,9 +1372,15 @@ void setup() {
   if (g_rotation >= 0 && g_rotation <= 3) fixRotation(g_rotation);  // rotation= no config.txt
   for (int c = 0; c < 27; c++) g_ed[c] = g_edAvg[c] = -128;
   bd_mark(5, "procurando C6");
+  g_cmdSeq = esp_random();        // o C6 descarta seq repetido (Cardputer pode ter reiniciado)
   findProbe();
+  if (g_transport == T_ENOW) {
+    g_enState = EN_HUNT;          // ja ouviu o C6: pede o canal de trabalho
+    g_enT = g_enHop = g_lastHb - 1;
+    sendWinPreset();
+  }
   bd_mark(6, "monitor Wi-Fi");
-  if (!g_skipWifi) wifiMonStart();
+  wifiMonStart();
   bd_mark(100, "setup ok");
 }
 
@@ -989,6 +1390,11 @@ void loop() {
   handleKeys();
   walkTick();
   wifiMonTick();
+  enowCmdTick();
+  enowLinkTick();
+  abTick();
+  static uint32_t lastKa = 0;
+  if (millis() - lastKa > 3000) { lastKa = millis(); linkSend("KA"); }
 
   static uint32_t lastDraw = 0;
   if (millis() - lastDraw > 120) {
@@ -997,7 +1403,8 @@ void loop() {
     canvas.setTextSize(1);
     if (g_scr == SCR_LIVE) drawLive();
     else if (g_scr == SCR_WALK) drawWalk();
-    else drawSurvey();
+    else if (g_scr == SCR_SURVEY) drawSurvey();
+    else drawLink();
     canvas.pushSprite(0, 0);
   }
   if (g_rawLog && g_rawFile) {

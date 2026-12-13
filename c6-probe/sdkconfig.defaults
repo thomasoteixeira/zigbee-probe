@@ -6,3 +6,5 @@ CONFIG_LOG_DEFAULT_LEVEL_WARN=y
 # Wi-Fi (ESP-NOW) + 802.15.4 no mesmo radio
 CONFIG_ESP_COEX_SW_COEXIST_ENABLE=y
 CONFIG_PARTITION_TABLE_SINGLE_APP_LARGE=y
+# ESP-NOW com janela de escuta (o Wi-Fi dorme fora dela, sem estar associado)
+CONFIG_ESP_WIFI_STA_DISCONNECTED_PM_ENABLE=y

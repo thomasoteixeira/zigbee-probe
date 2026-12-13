@@ -1,4 +1,4 @@
-# TH Zigbee Field Analyzer — v0.2
+# TH Zigbee Field Analyzer — v0.3
 
 Diagnóstico da rede Zigbee de Araruama com **Cardputer ADV + Seeed XIAO ESP32-C6**.
 
@@ -28,14 +28,37 @@ O Cardputer testa sozinho as quatro combinações (G15/G13, G13/G15, G1/G2, G2/G
 
 ### Sem fio (ESP-NOW)
 
-Alimente o C6 sozinho (USB ou bateria) e ligue o Cardputer sem cabo entre eles. O link usa o canal Wi-Fi 1 (longe do Zigbee 25).
+Alimente o C6 sozinho (USB ou bateria) e ligue o Cardputer sem cabo entre eles.
 
-Limitações, por física do rádio:
-- O C6 tem **um rádio só** para Zigbee e Wi-Fi. Com ESP-NOW ativo ele reparte o tempo entre os dois e **perde parte dos pacotes Zigbee**. Para o walk test, use o cabo.
-- O S3 do Cardputer também fica preso no canal 1, então o **monitor de Wi-Fi no canal 13 fica desligado** nesse modo.
-- Uso ideal: deixar o C6 fixo num cômodo (ex.: onde um router novo seria instalado) e ler de longe.
+- Os dois se encontram no canal Wi-Fi 1. Depois vão juntos para o canal que o Cardputer monitora (13 para o Zigbee 25), e o **monitor de Wi-Fi continua funcionando** no modo sem fio. Os pacotes do próprio C6 são descontados.
+- Se o C6 sumir, o Cardputer procura alternando entre o canal 1 e o 13. Se o C6 ficar 12 s sem notícia do Cardputer, volta sozinho para o canal 1.
+- O C6 manda **um resumo por dispositivo a cada 1 s** (quantidade, RSSI médio e máximo), não cada quadro.
+- O Wi-Fi do C6 só acorda numa janela curta (padrão: 150 ms a cada 2 s). No resto do tempo o rádio fica todo no Zigbee.
+- Comandos (beacon, survey…) são reenviados até o C6 confirmar. Por isso podem levar até ~2 s.
+- Se o monitor de Wi-Fi atrapalhar o ESP-NOW, o Cardputer desliga o monitor sozinho e avisa. A tecla `w` liga e desliga o monitor na mão.
 
-Assim que o C6 recebe um comando pelo cabo, ele desliga o próprio Wi-Fi e dedica o rádio inteiro ao Zigbee.
+### Teste A/B (tela LINK)
+
+Com o **cabo ligado**, abra a tela LINK e aperte ENTER. São 48 s alternando "só cabo" e "cabo + ESP-NOW" (A, B, A, B):
+- **captura**: quantos quadros Zigbee o C6 deixa de ouvir quando o Wi-Fi dele está ligado;
+- **ESP-NOW**: quantos pacotes não chegaram ao Cardputer (pela sequência numerada);
+- **total**: meta < 5%. O resultado vai para `ab_test.csv`.
+
+A tecla `j` troca a janela do Wi-Fi do C6: 2000/150 (padrão), 1000/100 ou "sempre acordado", que é o comportamento da v0.2. Rode o teste com cada uma para comparar. O tráfego Zigbee varia, então repita o teste algumas vezes.
+
+### LED do C6 (amarelo)
+
+| LED | Significado |
+|---|---|
+| 3 piscadas rápidas | acabou de ligar |
+| pisca rápido | survey em andamento |
+| 5 piscadas a cada 2 s | erro no Wi-Fi/ESP-NOW |
+| aceso 1 s / apagado 1 s | nenhum quadro Zigbee nos últimos 5 s (canal errado? antena?) |
+| aceso fixo, cintilando | cabo ligado (cada quadro Zigbee dá uma piscadinha) |
+| 2 piscadas a cada 2 s | conectado ao Cardputer por ESP-NOW |
+| 1 piscada a cada 2 s | sozinho, esperando o Cardputer |
+
+O comando `LED 0` apaga o LED.
 
 ## Instalação
 
@@ -50,7 +73,8 @@ Assim que o C6 recebe um comando pelo cabo, ele desliga o próprio Wi-Fi e dedic
 - **LIVE**: quem está sendo ouvido, ordenado por RSSI. `R` = router, `E` = end device, `C` = coordenador. Topo direito: tráfego Wi-Fi no canal que sobrepõe o Zigbee.
 - **WALK**: digite o nome do ponto → ENTER → fique parado 30 s. O Cardputer manda 4 beacon requests (todo router ao alcance responde), mede Wi-Fi e dá a nota do ponto.
 - **SURVEY**: energia nos canais Zigbee 11–26 (C6) + APs Wi-Fi por canal (S3, varredura passiva).
-- `b` beacon manual, `l` log bruto, `r` zera a lista, `TAB` troca de tela.
+- **LINK**: estado do link (canal, pacotes perdidos, comandos confirmados) e teste A/B.
+- `b` beacon manual, `l` log bruto, `r` zera a lista, `w` monitor Wi-Fi, `TAB` troca de tela.
 
 ### Nota do ponto (0–100)
 
@@ -66,19 +90,20 @@ Para escolher onde instalar um router novo: o ponto bom é **antes** do buraco, 
 - `walk_detail.csv`: cada dispositivo ouvido em cada ponto (mediana, máximo, amostras).
 - `survey.csv`: energia por canal + APs Wi-Fi sobrepostos.
 - `raw_<sessão>.csv`: log bruto do C6 (opcional, tecla `l`).
+- `ab_test.csv`: resultados do teste A/B.
 
-## Protocolo C6 → Cardputer (texto, 460800 8N1)
+## Protocolo C6 → Cardputer (texto; cabo 460800 8N1 ou ESP-NOW)
 
 ```
-H,ver,ch,frames,drops,acks_1s,frames_1s
-D,ch,rssi,lqi,pan,macsrc,macdst,nwksrc,nwkdst,radius,nft,ieee
-C,ch,rssi,lqi,pan,macsrc,macdst,cmd
-B,ch,rssi,lqi,pan,src,rcap,depth,edcap,extpan
+H,ver,ch,frames,drops,acks_1s,frames_1s,wch
+N,estado,tx,txerr,rx,wch,intervalo,janela
+D,ch,rssi,lqi,pan,macsrc,macdst,nwksrc,nwkdst,radius,nft,ieee   (só cabo)
+C,ch,rssi,lqi,pan,macsrc,macdst,cmd                              (só cabo)
+B,ch,rssi,lqi,pan,src,rcap,depth,edcap,extpan                    (só cabo)
+R,ch,src,pan,n,rssi_med,rssi_max,lqi,flags,ieee                  (só ESP-NOW, 1×/s)
 E,ch,avg,max
 S,begin|end
 ```
-Comandos: `CH n`, `SURVEY`, `BEACON`, `ANT INT|EXT`, `ECHO 0|1`, `ENOW OFF`, `PING`.
+Comandos: `CH n`, `SURVEY`, `BEACON`, `ANT INT|EXT`, `ECHO 0|1`, `ENOW ON|OFF`, `ENOW WIN i j`, `WCH n`, `LED 0|1`, `KA`, `PING`.
 
-Pacote ESP-NOW (broadcast, canal 1): `ZF1` + tipo (`L` = linhas do C6, `C` = comando) + [seq, só em comandos] + texto.
-
-O mesmo protocolo de linhas vai servir para os outros transportes (ESP-NOW, USB), sem mudar a lógica do app.
+Pacotes ESP-NOW `ZF2`: `L`+seq16+linhas (C6→Cardputer), `C`+seq8+comando, `A`+seq8 (confirmação).
