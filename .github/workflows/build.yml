@@ -53,14 +53,16 @@ jobs:
           python -m esptool --chip esp32c6 merge-bin \
             -o dist/zigprobe-c6-merged.bin --flash-mode dio --flash-size 4MB \
             0x0 $B/bootloader.bin 0x8000 $B/partitions.bin 0x10000 $B/firmware.bin
-          # imagem completa (bootloader + tabela + app em 0x10000), igual aos firmwares
-          # que o Launcher instala sem problema
-          cp cardputer/.pio/build/cardputer_adv/firmware.factory.bin dist/CARDPUTER-zigbee-field.bin
-          python -m esptool image-info cardputer/.pio/build/cardputer_adv/firmware.bin | grep -iE "valid|Chip ID"
+          # app solto: serve para o SD e para o OTA da WebUI do Launcher
+          cp cardputer/.pio/build/cardputer_adv/firmware.bin dist/CARDPUTER-zigbee-field.bin
+          # imagem completa: so para gravar pelo esptool no endereco 0x0 (apaga o Launcher)
+          cp cardputer/.pio/build/cardputer_adv/firmware.factory.bin dist/CARDPUTER-zigbee-field-completo-esptool-0x0.bin
+          python -m esptool image-info dist/CARDPUTER-zigbee-field.bin | grep -iE "valid|Chip ID"
           mv dist/zigprobe-c6-merged.bin dist/C6-zigprobe-gravar-pelo-Mac-0x0.bin
           P="pkg/zigbee-field-v$V"
           mkdir -p "$P/1-Cardputer-copiar-para-SD-firmwares" "$P/2-C6-gravar-pelo-Mac" "$P/3-SD-raiz"
           cp dist/CARDPUTER-zigbee-field.bin "$P/1-Cardputer-copiar-para-SD-firmwares/"
+          cp dist/CARDPUTER-zigbee-field-completo-esptool-0x0.bin "$P/"
           cp dist/C6-zigprobe-gravar-pelo-Mac-0x0.bin "$P/2-C6-gravar-pelo-Mac/"
           cp -r sd/zigbee "$P/3-SD-raiz/"
           cp README.md "$P/"
@@ -82,7 +84,7 @@ jobs:
             gh release upload "$TAG" dist/* --clobber
           else
             gh release create "$TAG" dist/* --title "Zigbee Field v${VERSION}" \
-              --notes "Build ${GITHUB_SHA::7} (run ${GITHUB_RUN_NUMBER}). CARDPUTER-*.bin vai no SD e se instala pelo Launcher. C6-*.bin NAO vai no Cardputer: grave no XIAO C6 pelo Mac (esptool-js, endereco 0x0)."
+              --notes "Build ${GITHUB_SHA::7} (run ${GITHUB_RUN_NUMBER}). CARDPUTER-zigbee-field.bin: instale pelo Launcher (SD ou OTA da WebUI). CARDPUTER-zigbee-field-completo-esptool-0x0.bin: so pelo esptool em 0x0, substitui o Launcher. C6-*.bin NAO vai no Cardputer: grave no XIAO C6 pelo Mac (esptool-js, endereco 0x0)."
           fi
 
       - name: Guarda binarios no branch builds (para analise)
