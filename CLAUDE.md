@@ -58,7 +58,13 @@ O firmware existe para **resolver a rede Zigbee de Araruama**: descobrir onde (e
 - Mudos há semanas (bateria ou órfãos; o último LQI era razoável, então pode não ser rádio): Cozinha Temperatura (~125 d), Área Gourmet Porta Fundos Esquerda (~87 d) e Direita (~72 d), Lavanderia Temperatura (~37 d), Área Gourmet Temperatura (~35 d), Suíte Pomar Temperatura (~31 d), Lavanderia Porta (~17 d).
 - LQI baixo no último salto (≤ 84): Mezanino Banheiro Superior Tomada 68, Suíte Lagoa Banheiro Tomada/Porta e Cama Direita 72–76, Suíte Master Varanda/Presença Banheiro 76, Suíte Master Cama Esquerda 84.
 - Logs do Z2M giram a cada ~30 min (10 MB) por causa do volume; histórico curto.
-- Hipótese principal: **congestionamento pelos mmWave**, mais que falta de cobertura. Testar antes de instalar routers.
+- Histórico (Thomas): a rede já era muito ruim **antes** dos mmWave; melhorou quando eles entraram (mais routers), mas não resolveu.
+- Leitura: dois problemas somados — **backbone fraco** (routers Tuya ruins, interruptores e mmWave) e **carga alta** dos mmWave (~0,6 msg/s cada, sem opção de reduzir no Z2M 2.14.4: o converter `ZY-M100-S_2` não expõe intervalo de relatório).
+
+## Objetivo dos routers C6 (decisão do Thomas, 13/12/2026)
+- **Os mmWave ficam** (presença confiável para luzes e segurança) e os interruptores Tuya também. Não propor trocá-los nem desligá-los.
+- Os C6 viram o **backbone**: a malha deve passar a depender deles e não dos Tuya para rotear. Tuya ligado na tomada sempre roteia (não dá para desligar isso); o caminho é ter C6 bem posicionados, com links fortes, para que rotas e pais dos end devices passem a ser C6.
+- KPI principal: **dependência de Tuya** = % das rotas até o coordenador e % dos end devices cujo pai/próximo salto é Tuya × C6 (via networkmap do Z2M: Mgmt_Lqi/Mgmt_Rtg). Junto: erros de rota/h, quedas, travamentos do coordenador.
 
 ## Roadmap focado (aprovado em 13/12/2026, substitui o anterior)
 - **v0.3 — ESP-NOW confiável** (feita, falta testar em hardware).
@@ -71,7 +77,7 @@ O firmware existe para **resolver a rede Zigbee de Araruama**: descobrir onde (e
 - **v0.6 — Router de teste**: ZigRouter num **segundo C6** (o primeiro segue como sonda independente); vizinhos/LQI (Mgmt_Lqi), custo de rota, filhos, ping (sucesso/latência); nota de candidato 40% ligação à malha / 30% ganho de cobertura / 20% interferência / 10% redundância.
 - **v0.7 — Instalação e acompanhamento**: routers definitivos instrumentados reportando pelo Zigbee (atributos próprios + converter externo no Z2M) → painel no HA e comparação contínua com a baseline.
 - **Fora do caminho principal** (só se fizer falta): descoberta genérica de outras redes, sniffer com hex/PCAP, protocolo binário completo, modo CANAIS completo, WebUI no iPad, Dial.
-- Experimento recomendado antes do v0.6 (não precisa de firmware): reduzir o tráfego dos mmWave (opções de report no Z2M ou desligar alguns por uma noite) e comparar erros de rota/disponibilidade.
+- Baseline lógica de topologia: rodar o networkmap do Z2M (com rotas) fora do horário de uso e guardar o resultado para medir a "dependência de Tuya" antes e depois de cada C6.
 
 ## Status de testes em hardware
 - v0.1.5/0.1.6: app, T1 e T2 rodam no Cardputer ADV.
