@@ -9,7 +9,7 @@ void setup() {
   M5Cardputer.begin(cfg, true);
   bd_mark(2, "tela");
   auto &d = M5Cardputer.Display;
-  d.setRotation(1);
+  fixRotation();
   d.fillScreen(TFT_BLACK);
   d.setTextColor(TFT_GREEN, TFT_BLACK);
   d.setTextSize(2);

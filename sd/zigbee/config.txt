@@ -1,2 +1,3 @@
 channel=25
 pan=238b
+# rotation=0..3 (opcional; sem esta linha a rotacao e automatica)

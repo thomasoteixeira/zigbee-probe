@@ -4,6 +4,15 @@
 #include <Arduino.h>
 #include <esp_system.h>
 #include <esp_attr.h>
+#include <M5Unified.h>
+
+// A M5GFX atual ja aplica a rotacao do Cardputer/ADV na rotacao 0.
+// Versoes antigas nao: nelas a tela vem em retrato e precisa de setRotation(1).
+static inline void fixRotation(int forced = -1) {
+  auto &d = M5.Display;
+  if (forced >= 0) { d.setRotation(forced); return; }
+  if (d.width() < d.height()) d.setRotation((d.getRotation() + 1) % 4);
+}
 
 static RTC_NOINIT_ATTR uint32_t bd_magic;
 static RTC_NOINIT_ATTR uint32_t bd_stage;

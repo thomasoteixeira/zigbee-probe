@@ -26,7 +26,7 @@ void setup() {
   bd_mark(1, "M5Cardputer.begin");
   auto cfg = M5.config();
   M5Cardputer.begin(cfg, true);
-  M5Cardputer.Display.setRotation(1);
+  fixRotation();
   M5Cardputer.Display.fillScreen(TFT_BLACK);
   M5Cardputer.Display.setTextSize(1);
   line(TFT_CYAN, "TESTE 2  board=%d heap=%u", (int)M5.getBoard(), (unsigned)ESP.getFreeHeap());

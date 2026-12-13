@@ -22,11 +22,12 @@
 #include <algorithm>
 #include "bootdiag.h"
 
-#define APP_VER "0.1.5"
+#define APP_VER "0.1.6"
 
 // ---------------------------------------------------------------- config
 static uint8_t  g_channel = 25;
 static uint16_t g_pan = 0x238b;
+static int      g_rotation = -1;  // -1 = automatico
 static const uint32_t LINK_BAUD = 460800;
 static const uint32_t WALK_MS = 30000;
 
@@ -210,6 +211,7 @@ static void loadConfig() {
     l.trim();
     if (l.startsWith("channel=")) g_channel = l.substring(8).toInt();
     else if (l.startsWith("pan=")) g_pan = strtoul(l.substring(4).c_str(), nullptr, 16);
+    else if (l.startsWith("rotation=")) g_rotation = l.substring(9).toInt();
   }
   f.close();
 }
@@ -842,7 +844,7 @@ void setup() {
   auto cfg = M5.config();
   M5Cardputer.begin(cfg, true);
   bd_mark(2, "canvas");
-  M5Cardputer.Display.setRotation(1);
+  fixRotation();
   M5Cardputer.Speaker.setVolume(90);
   canvas.setColorDepth(16);
   canvas.createSprite(240, 135);
@@ -860,6 +862,7 @@ void setup() {
     loadRegistry();
     loadSession();
   }
+  if (g_rotation >= 0 && g_rotation <= 3) fixRotation(g_rotation);  // rotation= no config.txt
   for (int c = 0; c < 27; c++) g_ed[c] = g_edAvg[c] = -128;
   bd_mark(5, "procurando C6");
   findProbe();
