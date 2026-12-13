@@ -7,6 +7,8 @@
 //   PONTOS antes (baseline) x depois por ponto; b troca a fase
 //   SURVEY energia por canal Zigbee (C6) + redes Wi-Fi por canal (S3)
 //   LINK   estado do link com o C6 (cabo/ESP-NOW) e teste A/B cabo x ESP-NOW
+//   ROUTER C6 com o ZigRouter (cabo): estado na rede e vizinhos com LQI;
+//          ENTER grava um retrato em router_nbr.csv (ponto = o escolhido em PONTOS)
 //   SIST   atualizacao pelo GitHub (Wi-Fi), gravar o C6 pelo cabo, trocar app
 //
 // Teclas na LIVE: b = beacon request, l = liga/desliga log bruto no SD,
@@ -22,6 +24,7 @@
 //   raw_<sessao>.csv   log bruto (opcional)
 //   ab_test.csv        resultado do teste A/B
 //   notes.csv          notas digitadas depois de cada ponto
+//   router_nbr.csv     retratos dos vizinhos do ZigRouter
 
 #include <M5Cardputer.h>
 #include <SD.h>
@@ -36,7 +39,7 @@
 #include "espflash.h"
 #include "ghupdate.h"
 
-#define APP_VER "0.5.0"
+#define APP_VER "0.6.0"
 
 // ---------------------------------------------------------------- config
 static uint8_t  g_channel = 25;
@@ -85,6 +88,15 @@ static volatile bool g_c6macOk = false;
 static uint32_t g_lastHb = 0;
 static String g_probeVer = "?";
 static String g_c6App = "?";                // resposta do comando APP (sonda/router)
+
+// ZigRouter (v0.6): linha Z (estado, 1 s) e V (vizinhos, 10 s)
+struct RtNbr { uint16_t sa; uint64_t ieee; char type, rel; uint8_t lqi; int8_t rssi; uint8_t cost, age; uint32_t seen; };
+static std::vector<RtNbr> g_rtNbr;
+static bool g_isRouter = false;
+static String g_rtState = "-", g_rtAnt = "?";
+static int g_rtCh = 0, g_rtTx = 0, g_rtNv = 0, g_rtRouters = 0, g_rtKids = 0, g_rtBest = 0, g_rtTemp = 0;
+static uint16_t g_rtPan = 0xffff, g_rtShort = 0xffff;
+static uint32_t g_rtUp = 0, g_rtNlme = 0, g_rtLeaves = 0, g_rtLastZ = 0, g_rtSnap = 0;
 static int g_c6Wch = 0;                     // canal Wi-Fi que o C6 diz estar usando
 static String g_nState = "?";
 static uint32_t g_nTx = 0, g_nTxErr = 0;
@@ -557,7 +569,8 @@ static bool tryLink(int rx, int tx) {
     while (Link.available()) {
       char c = Link.read();
       if (c == '\n') {
-        if (buf.startsWith("H,") || buf.startsWith("OK,")) {
+        if (buf.startsWith("H,") || buf.startsWith("OK,") || buf.startsWith("Z,")) {
+          if (buf.startsWith("Z,")) g_isRouter = true;
           g_linkRx = rx;
           g_linkTx = tx;
           return true;
@@ -670,12 +683,13 @@ static void handleLine(char *line) {
     g_rawFile.print(',');
     g_rawFile.println(line);
   }
-  char *f[14];
+  char *f[18];
   if (!line[0]) return;
-  int n = splitCsv(line, f, 14);
+  int n = splitCsv(line, f, 18);
   char t = f[0][0];
   if (t == 'H' && n >= 7) {
     g_probeVer = f[1];
+    if (g_isRouter) { g_isRouter = false; g_c6App = "sonda"; g_rtNbr.clear(); }
     g_aps = atoi(f[5]);
     g_fps = atoi(f[6]);
     if (n >= 8) g_c6Wch = atoi(f[7]);
@@ -757,9 +771,42 @@ static void handleLine(char *line) {
       g_ed[ch] = f[3][0] ? atoi(f[3]) : -128;
     }
   } else if (t == 'O' && f[0][1] == 'K' && n >= 2) {
-    // OK,APP ... / OK,ZIGROUTER teste <ver>
+    // OK,APP sonda ... / OK,APP router ...
     if (!strncmp(f[1], "APP ", 4)) g_c6App = String(f[1] + 4);
-    else if (!strncmp(f[1], "ZIGROUTER", 9)) { g_c6App = "router teste"; g_probeVer = "router"; g_lastHb = millis(); }
+  } else if (t == 'Z' && n >= 16) {
+    // ZigRouter: Z,ver,estado,ch,pan,short,tx,ant,viz,routers,filhos,melhor,temp_dC,up,nlme,saidas
+    g_isRouter = true;
+    g_probeVer = String("router ") + f[1];
+    if (!g_c6App.startsWith("router")) g_c6App = g_probeVer;
+    g_rtState = f[2];
+    g_rtCh = atoi(f[3]);
+    g_rtPan = strtoul(f[4], nullptr, 16);
+    g_rtShort = strtoul(f[5], nullptr, 16);
+    g_rtTx = atoi(f[6]);
+    g_rtAnt = f[7];
+    g_rtNv = atoi(f[8]);
+    g_rtRouters = atoi(f[9]);
+    g_rtKids = atoi(f[10]);
+    g_rtBest = atoi(f[11]);
+    g_rtTemp = atoi(f[12]);
+    g_rtUp = strtoul(f[13], nullptr, 10);
+    g_rtNlme = strtoul(f[14], nullptr, 10);
+    g_rtLeaves = strtoul(f[15], nullptr, 10);
+    g_lastHb = g_rtLastZ = millis();
+  } else if (t == 'V' && n >= 9) {
+    // V,short,ieee,tipo,rel,lqi,rssi,custo,idade
+    RtNbr v;
+    v.sa = strtoul(f[1], nullptr, 16);
+    v.ieee = strtoull(f[2], nullptr, 16);
+    v.type = f[3][0];
+    v.rel = f[4][0];
+    v.lqi = atoi(f[5]);
+    v.rssi = atoi(f[6]);
+    v.cost = atoi(f[7]);
+    v.age = atoi(f[8]);
+    v.seen = millis();
+    for (auto &x : g_rtNbr) if (x.sa == v.sa) { x = v; return; }
+    if (g_rtNbr.size() < 64) g_rtNbr.push_back(v);
   } else if (t == 'S' && n >= 2) {
     if (!strcmp(f[1], "end")) {
       g_surveyBusy = false;
@@ -812,7 +859,7 @@ static uint16_t rssiColor(int r) {
   return TFT_RED;
 }
 
-enum Screen { SCR_LIVE, SCR_WALK, SCR_PONTOS, SCR_SURVEY, SCR_LINK, SCR_SIST, SCR_N };
+enum Screen { SCR_LIVE, SCR_WALK, SCR_PONTOS, SCR_SURVEY, SCR_LINK, SCR_ROUTER, SCR_SIST, SCR_N };
 static Screen g_scr = SCR_LIVE;
 
 static void drawHeader(const char *title) {
@@ -1804,14 +1851,14 @@ static void runScan() {
 //   u  procura a ultima release no GitHub
 //   d  baixa: Cardputer -> /firmwares, C6 -> /zigbee/c6 (confere SHA-256)
 //   c  grava a sonda no C6 pelo cabo (imagem completa em 0x0)
-//   t  grava o router de teste no slot do router (0x1A0000)
+//   t  grava o ZigRouter no slot do router (0x1A0000)
 //   a  troca o app do C6 (sonda <-> router)
 //   ENTER depois de baixar o Cardputer: reinicia para instalar pelo Launcher
 static const char *C6_PROBE_FILE = "/zigbee/c6/zigprobe-completo-0x0.bin";
-static const char *C6_ROUTER_FILE = "/zigbee/c6/zigrouter-teste-0x1A0000.bin";
+static const char *C6_ROUTER_FILE = "/zigbee/c6/zigrouter-0x1A0000.bin";
 static const char *ASSET_CARD = "CARDPUTER-zigbee-field.bin";
 static const char *ASSET_C6 = "C6-zigprobe-gravar-pelo-Mac-0x0.bin";
-static const char *ASSET_ROUTER = "C6-zigrouter-teste-0x1A0000.bin";
+static const char *ASSET_ROUTER = "C6-zigrouter-0x1A0000.bin";
 static const uint32_t C6_ROUTER_OFFSET = 0x1A0000;
 
 enum SistState { SI_MENU, SI_WIFI_LIST, SI_WIFI_PASS, SI_BUSY, SI_C6_BOOT };
@@ -1824,7 +1871,7 @@ static uint16_t g_siMsgColor = TFT_LIGHTGREY;
 static ghupdate::Release g_rel;
 static bool g_relOk = false;
 static String g_cardFile = "";       // Cardputer baixado, esperando o Launcher
-static char g_c6Kind = 'p';           // p = gravar sonda, t = router de teste
+static char g_c6Kind = 'p';           // p = gravar sonda, t = ZigRouter
 
 static void siMsg(const String &m, uint16_t c = TFT_LIGHTGREY) { g_siMsg = m; g_siMsgColor = c; }
 
@@ -1918,7 +1965,7 @@ static void downloadAll() {
   SD.mkdir("/zigbee/c6");
   struct Item { const char *asset; String path; const char *title; } items[] = {
     {ASSET_C6, C6_PROBE_FILE, "C6 sonda (completo)"},
-    {ASSET_ROUTER, C6_ROUTER_FILE, "C6 router de teste"},
+    {ASSET_ROUTER, C6_ROUTER_FILE, "C6 ZigRouter"},
     {ASSET_CARD, "/firmwares/zigbee-field-v" + g_rel.version + ".bin", "Cardputer"},
   };
   int ok = 0, n = 0;
@@ -1972,7 +2019,7 @@ static void flashC6(char kind) {
   uint32_t off = kind == 't' ? C6_ROUTER_OFFSET : 0;
   File f = SD.open(path);
   if (!f) { siMsg(String("falta ") + path + " (d baixa)", TFT_RED); g_si = SI_MENU; return; }
-  g_progTitle = kind == 't' ? "Gravando o router de teste no C6" : "Gravando a sonda no C6";
+  g_progTitle = kind == 't' ? "Gravando o ZigRouter no C6" : "Gravando a sonda no C6";
   // C6 rodando sonda/router v0.5+ pelo cabo: reinicia sozinho no bootloader
   if (g_transport != T_NONE && millis() - g_lastHb < 5000) {
     linkSend("DL");
@@ -2057,7 +2104,7 @@ static void drawSist() {
   if (g_si == SI_C6_BOOT) {
     canvas.setTextColor(TFT_YELLOW);
     canvas.setCursor(3, 16);
-    canvas.print(g_c6Kind == 't' ? "Gravar ROUTER DE TESTE no C6" : "Gravar SONDA no C6");
+    canvas.print(g_c6Kind == 't' ? "Gravar ZIGROUTER no C6" : "Gravar SONDA no C6");
     canvas.setTextColor(TFT_WHITE);
     canvas.setCursor(3, 30);
     canvas.print("Precisa do cabo (D6/D7/GND).\n\n");
@@ -2085,7 +2132,7 @@ static void drawSist() {
   canvas.printf("SD c6: sonda %s  router %s", SD.exists(C6_PROBE_FILE) ? "ok" : "--", SD.exists(C6_ROUTER_FILE) ? "ok" : "--");
   canvas.setTextColor(TFT_CYAN);
   canvas.setCursor(3, 68);
-  canvas.print("n rede  u procura  d baixa\nc grava sonda  t grava router teste\na troca app do C6 (sonda/router)");
+  canvas.print("n rede  u procura  d baixa\nc grava sonda  t grava ZigRouter\na troca app do C6 (sonda/router)");
   canvas.setTextColor(g_siMsgColor);
   canvas.setCursor(3, 100);
   canvas.print(g_siMsg);
@@ -2143,6 +2190,120 @@ static void sistKeys(Keyboard_Class::KeysState &ks) {
       siMsg(router ? "pedindo: voltar para a sonda" : "pedindo: trocar para o router", TFT_YELLOW);
     }
   }
+}
+
+// ------------------------------------------------------------ tela ROUTER
+static int g_rtTop = 0;
+
+static String rtLabel(const RtNbr &v) {
+  int r = v.ieee ? regByIeee(v.ieee) : -1;
+  if (r < 0) r = regByNwk(v.sa);
+  if (r >= 0) return String(g_reg[r].label);
+  char b[8];
+  snprintf(b, sizeof(b), "%04x", v.sa);
+  return String(b);
+}
+
+// vizinhos vivos: routers/coordenador primeiro, depois por LQI
+static void rtSorted(std::vector<RtNbr> &out) {
+  uint32_t now = millis();
+  g_rtNbr.erase(std::remove_if(g_rtNbr.begin(), g_rtNbr.end(),
+                               [&](const RtNbr &v) { return now - v.seen > 35000; }), g_rtNbr.end());
+  out = g_rtNbr;
+  std::sort(out.begin(), out.end(), [](const RtNbr &a, const RtNbr &b) {
+    bool ra = a.type != 'E', rb = b.type != 'E';
+    if (ra != rb) return ra;
+    return a.lqi > b.lqi;
+  });
+}
+
+static void drawRouter() {
+  drawHeader("ROUTER");
+  if (!g_isRouter) {
+    canvas.setTextColor(TFT_LIGHTGREY);
+    canvas.setCursor(3, 20);
+    canvas.print("Este C6 esta no app da sonda.\n\nPara virar router: tela SIST, tecla a\n(troca o app) ou t (grava o ZigRouter).\n\nO router fala pelo cabo (D6/D7).");
+    drawFooter("TAB tela");
+    return;
+  }
+  bool alive = millis() - g_rtLastZ < 6000;
+  uint16_t sc = !alive ? TFT_RED : g_rtState == "rede" ? TFT_GREEN : TFT_YELLOW;
+  canvas.setTextColor(sc);
+  canvas.setCursor(3, 15);
+  if (!alive) canvas.print("sem sinal do router");
+  else if (g_rtState == "rede") canvas.printf("NA REDE ch%d pan %04x end %04x", g_rtCh, g_rtPan, g_rtShort);
+  else if (g_rtState == "busca") canvas.print("PROCURANDO: Permit join no Z2M");
+  else canvas.print("iniciando...");
+  canvas.setTextColor(TFT_LIGHTGREY);
+  canvas.setCursor(3, 25);
+  canvas.printf("TX %+d dBm ant %s  %d.%dC  up %luh%02lu", g_rtTx, g_rtAnt.c_str(), g_rtTemp / 10,
+                abs(g_rtTemp % 10), (unsigned long)(g_rtUp / 3600), (unsigned long)(g_rtUp / 60 % 60));
+  canvas.setCursor(3, 35);
+  canvas.setTextColor(g_rtBest >= 150 ? TFT_GREEN : g_rtBest >= 90 ? TFT_YELLOW : TFT_RED);
+  canvas.printf("melhor LQI %d", g_rtBest);
+  canvas.setTextColor(TFT_LIGHTGREY);
+  canvas.printf("  routers %d filhos %d nlme %lu", g_rtRouters, g_rtKids, (unsigned long)g_rtNlme);
+  std::vector<RtNbr> v;
+  rtSorted(v);
+  g_rtTop = std::max(0, std::min(g_rtTop, (int)v.size() - 7));
+  canvas.setTextColor(TFT_DARKGREY);
+  canvas.setCursor(3, 46);
+  canvas.print("vizinho          t r  LQI rssi c");
+  int y = 56;
+  for (int k = g_rtTop; k < (int)v.size() && y < 122; k++, y += 10) {
+    const RtNbr &x = v[k];
+    canvas.setTextColor(x.lqi >= 150 ? TFT_GREEN : x.lqi >= 90 ? TFT_YELLOW : TFT_RED);
+    canvas.setCursor(3, y);
+    String l = rtLabel(x);
+    if (l.length() > 16) l = l.substring(0, 16);
+    canvas.printf("%-16s %c %c %4u %4d %u", l.c_str(), x.type, x.rel, x.lqi, x.rssi, x.cost);
+  }
+  if (v.empty()) {
+    canvas.setTextColor(TFT_DARKGREY);
+    canvas.setCursor(3, 58);
+    canvas.print("(vizinhos chegam a cada 10 s)");
+  }
+  drawFooter("ENTER grava  n viz  e antena  ;. rola");
+}
+
+static void rtSave() {
+  if (!g_sdOk) { setStatus("sem SD"); return; }
+  std::vector<RtNbr> v;
+  rtSorted(v);
+  g_rtSnap++;
+  String pt = g_pt.empty() ? String("") : g_pt[std::min(g_ptSel, (int)g_pt.size() - 1)].loc;
+  pt.replace(",", " ");
+  const char *hdr = "session,snap,ms,point,router,state,ch,tx,ant,best_lqi,routers,children,nlme,"
+                    "nbr,ieee,label,type,rel,lqi,rssi,cost,age";
+  String base = String(g_session) + "," + g_rtSnap + "," + millis() + "," + pt + "," + String(g_rtShort, HEX) + "," +
+                g_rtState + "," + g_rtCh + "," + g_rtTx + "," + g_rtAnt + "," + g_rtBest + "," + g_rtRouters + "," +
+                g_rtKids + "," + g_rtNlme;
+  if (v.empty()) appendLine("/zigbee/router_nbr.csv", hdr, base + ",,,,,,,,,");
+  for (auto &x : v) {
+    char ie[20];
+    snprintf(ie, sizeof(ie), "%016llx", (unsigned long long)x.ieee);
+    String lab = rtLabel(x);
+    lab.replace(",", " ");
+    appendLine("/zigbee/router_nbr.csv", hdr,
+               base + "," + String(x.sa, HEX) + "," + ie + "," + lab + "," + x.type + "," + x.rel + "," + (int)x.lqi + "," +
+                   (int)x.rssi + "," + (int)x.cost + "," + (int)x.age);
+  }
+  setStatus(String("retrato ") + g_rtSnap + " gravado" + (pt.length() ? " (" + pt + ")" : ""));
+  beep(2400, 60);
+}
+
+static void routerKeys(Keyboard_Class::KeysState &ks) {
+  for (char c : ks.word) {
+    if (c == ';') g_rtTop = std::max(0, g_rtTop - 1);
+    else if (c == '.') g_rtTop++;
+    else if (c == 'n') { linkSend("NBR"); setStatus("pedindo vizinhos"); }
+    else if (c == 'e') {
+      bool ext = g_rtAnt == "EXT";
+      linkSend(ext ? "ANT INT" : "ANT EXT");
+      setStatus(ext ? "antena: ceramica" : "antena: externa (U.FL)");
+    }
+  }
+  if (ks.enter && g_isRouter) rtSave();
 }
 
 // ---------------------------------------------------------------- input
@@ -2208,6 +2369,7 @@ static void handleKeys() {
     return;
   }
   if (g_scr == SCR_SIST) { sistKeys(ks); return; }
+  if (g_scr == SCR_ROUTER) { routerKeys(ks); return; }
   if (g_scr == SCR_PONTOS) {
     for (char c : ks.word) {
       if (c == ';') g_ptSel = std::max(0, g_ptSel - 1);
@@ -2298,6 +2460,9 @@ void setup() {
   }
   if (g_noProbe) {
     g_scr = SCR_SIST;
+  } else if (g_isRouter) {
+    g_scr = SCR_ROUTER;           // C6 no app do router: nada de SCAN
+    linkSend("APP");
   } else {
     if (g_chAuto) {
       bd_mark(7, "procurando a rede");
@@ -2333,6 +2498,7 @@ void loop() {
     else if (g_scr == SCR_PONTOS) drawPontos();
     else if (g_scr == SCR_SURVEY) drawSurvey();
     else if (g_scr == SCR_SIST) drawSist();
+    else if (g_scr == SCR_ROUTER) drawRouter();
     else drawLink();
     canvas.pushSprite(0, 0);
   }

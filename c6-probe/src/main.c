@@ -66,7 +66,6 @@
  *   2 piscadas a cada 2 s         ESP-NOW com o Cardputer
  *   1 piscada a cada 2 s          sozinho, esperando o Cardputer
  */
-#ifndef ZIGROUTER_STUB   /* o build do router de teste usa router_stub.c */
 #include <stdio.h>
 #include <stdarg.h>
 #include <stdlib.h>
@@ -93,7 +92,7 @@
 #include "soc/soc.h"
 #include "soc/lp_aon_reg.h"
 
-#define FW_VER      "0.5.0"
+#define FW_VER      "0.6.0"
 #define LINK_UART   UART_NUM_1
 #define LINK_TX     16      /* XIAO D6 */
 #define LINK_RX     17      /* XIAO D7 */
@@ -928,4 +927,3 @@ void app_main(void)
     xTaskCreate(cmd_task, "cmd", 4096, NULL, 9, NULL);
     xTaskCreate(enow_task, "enow", 3072, NULL, 8, NULL);
 }
-#endif /* ZIGROUTER_STUB */

@@ -1,4 +1,4 @@
-# TH Zigbee Field Analyzer — v0.5
+# TH Zigbee Field Analyzer — v0.6
 
 Diagnóstico da rede Zigbee de Araruama com **Cardputer ADV + Seeed XIAO ESP32-C6**.
 
@@ -73,10 +73,21 @@ Se o C6 ainda não tem firmware (ou está desligado), aperte qualquer tecla na t
   - Cardputer → `/firmwares/zigbee-field-v<versão>.bin`. ENTER reinicia; instale esse arquivo pelo Launcher.
   - C6 → `/zigbee/c6/zigprobe-completo-0x0.bin` e `/zigbee/c6/zigrouter-teste-0x1A0000.bin`.
 - `c` grava a sonda no C6 **pelo cabo** (D6/D7/GND; leva ~40 s). Se o C6 já roda v0.5 e responde, ele entra sozinho no modo de gravação (comando `DL`). Na 1ª vez, ou se não responder: segure BOOT no C6, aperte e solte RESET, solte BOOT, e então ENTER. DEL cancela a procura.
-- `t` grava o **router de teste** no slot do router (só prova a troca de app; o ZigRouter de verdade vem na v0.6).
+- `t` grava o **ZigRouter** no slot do router.
 - `a` troca o app do C6: sonda ↔ router (comando `APP ROUTER` / `APP PROBE`; o C6 reinicia no outro app).
 
 O C6 agora tem dois apps: sonda em `ota_0` (0x20000) e router em `ota_1` (0x1A0000). Gravar a imagem completa em 0x0 volta sempre para a sonda.
+
+### ZigRouter (v0.6)
+
+Router Zigbee de verdade para o XIAO C6 (esp-zigbee-sdk 1.6, pilha ZBOSS), feito para virar backbone da malha. TX +20 dBm, antena externa (U.FL) por padrão.
+
+- **C6 que vai ser router:** grave `C6-zigrouter-completo-0x0.bin` em 0x0 pelo Chrome do Mac (já liga no router; a sonda fica no outro slot). Ou, num C6 com a sonda, `a` na SIST troca para o router.
+- **Parear:** no Z2M, *Permit join* (de preferência só pelo coordenador ou pelo router mais próximo). O LED pisca 2×/s enquanto procura e dá 1 piscada curta a cada 3 s quando está na rede. Ele aparece como `TH ZigRouter-C6` (o Z2M vai chamar de "não suportado" até a v0.7 trazer o converter; mesmo assim ele roteia e mostra a temperatura do chip).
+- **Sair da rede:** segure o BOOT do C6 por 5 s (ou `RESET ZB` pelo cabo). Ele volta a procurar.
+- **Tela ROUTER** (Cardputer pelo cabo D6/D7/GND): estado, canal, endereço, TX, antena, temperatura, e a tabela de **vizinhos com LQI/RSSI/custo**, routers primeiro (nome vindo do `devices.csv`). Verde ≥ 150, amarelo ≥ 90, vermelho abaixo. `e` troca a antena (fica gravado no C6), `n` pede os vizinhos agora, **ENTER grava um retrato** em `router_nbr.csv` com o ponto selecionado na tela PONTOS.
+- Para escolher onde instalar: ligue o router no ponto candidato, espere 1–2 min e grave o retrato. Bom ponto = vários routers com LQI alto, de preferência o coordenador ou outro C6 entre eles.
+- Trocar de app (`APP PROBE`) não tira o router da rede: a rede fica na partição `zb_storage`, que a sonda não toca.
 
 **SD:** a pasta `zigbee/` (`devices.csv`, `config.txt`, `points.txt`) fica na raiz do cartão.
 
@@ -92,6 +103,7 @@ No boot, o Cardputer acha o canal sozinho: manda beacon request de 11 a 26 e fic
   - Depois do resultado dá para **digitar uma nota** (ex.: "porta aberta", "chuva"). ENTER salva e vai para o próximo ponto.
 - **PONTOS**: cada ponto com a nota **antes** (baseline) e **depois**, e a diferença. Embaixo, interferência e % dos mmWave antes → depois. `b` duas vezes troca a fase (BASELINE ↔ DEPOIS; fica gravada no SD). ENTER mede o ponto selecionado.
 - **SURVEY**: energia nos canais Zigbee 11–26 (C6) + APs Wi-Fi por canal (S3, varredura passiva).
+- **ROUTER**: ZigRouter pelo cabo (acima).
 - **SIST**: atualização pelo GitHub e gravação do C6 (acima).
 - **LINK**: estado do link (canal, pacotes perdidos, comandos confirmados, linhas com checksum errado) e teste A/B.
 - `b` beacon manual, `l` log bruto, `r` zera a lista, `w` monitor Wi-Fi, `TAB` troca de tela.

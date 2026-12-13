@@ -5,6 +5,7 @@ on:
     branches: [main]
     paths:
       - "c6-probe/**"
+      - "c6-router/**"
       - "cardputer/**"
       - "sd/**"
       - "VERSION"
@@ -35,9 +36,13 @@ jobs:
       - name: Instala PlatformIO
         run: pip install -U platformio esptool
 
-      - name: Compila C6 (ZigProbe + router de teste)
+      - name: Compila C6 (ZigProbe)
         working-directory: c6-probe
         run: pio run 2>&1 | tee ../build-c6.log; exit ${PIPESTATUS[0]}
+
+      - name: Compila C6 (ZigRouter)
+        working-directory: c6-router
+        run: pio run 2>&1 | tee ../build-c6-router.log; exit ${PIPESTATUS[0]}
 
       - name: Compila Cardputer
         working-directory: cardputer
@@ -54,8 +59,21 @@ jobs:
           python -m esptool --chip esp32c6 merge-bin \
             -o dist/zigprobe-c6-merged.bin --flash-mode dio --flash-size 4MB \
             0x0 $B/bootloader.bin 0x8000 $B/partitions.bin 0x20000 $B/firmware.bin
-          cp c6-probe/.pio/build/xiao_c6_router_teste/firmware.bin dist/C6-zigrouter-teste-0x1A0000.bin
-          python -m esptool image-info dist/C6-zigrouter-teste-0x1A0000.bin | grep -iE "valid|Chip ID"
+          R=c6-router/.pio/build/xiao_c6_router
+          cmp c6-probe/partitions.csv c6-router/partitions.csv
+          cp $R/firmware.bin dist/C6-zigrouter-0x1A0000.bin
+          python -m esptool image-info dist/C6-zigrouter-0x1A0000.bin | grep -iE "valid|Chip ID"
+          # otadata apontando para ota_1 (seq 2): a imagem completa do router ja liga no router
+          python - <<'PY'
+          import struct, binascii
+          seq = struct.pack("<I", 2)
+          e = seq + b"\xff" * 20 + struct.pack("<I", 0xFFFFFFFF) + struct.pack("<I", binascii.crc32(seq, 0xFFFFFFFF) & 0xFFFFFFFF)
+          open("otadata-router.bin", "wb").write(e + b"\xff" * (0x2000 - len(e)))
+          PY
+          python -m esptool --chip esp32c6 merge-bin \
+            -o dist/C6-zigrouter-completo-0x0.bin --flash-mode dio --flash-size 4MB \
+            0x0 $B/bootloader.bin 0x8000 $B/partitions.bin 0xf000 otadata-router.bin \
+            0x20000 $B/firmware.bin 0x1A0000 $R/firmware.bin
           # app solto: serve para o SD e para o OTA da WebUI do Launcher
           cp cardputer/.pio/build/cardputer_adv/firmware.bin dist/CARDPUTER-zigbee-field.bin
           # imagem completa: so para gravar pelo esptool no endereco 0x0 (apaga o Launcher)
@@ -70,12 +88,12 @@ jobs:
           cp dist/CARDPUTER-zigbee-field-completo-esptool-0x0.bin "$P/"
           cp dist/CARDPUTER-TESTE*.bin "$P/1-Cardputer-copiar-para-SD-firmwares/"
           cp dist/C6-zigprobe-gravar-pelo-Mac-0x0.bin "$P/2-C6-gravar-pelo-Mac/"
-          cp dist/C6-zigrouter-teste-0x1A0000.bin "$P/2-C6-gravar-pelo-Mac/"
+          cp dist/C6-zigrouter-completo-0x0.bin "$P/2-C6-gravar-pelo-Mac/"
           cp -r sd/zigbee "$P/3-SD-raiz/"
           # o Cardputer grava o C6 a partir destes arquivos (tela SIST)
           mkdir -p "$P/3-SD-raiz/zigbee/c6"
           cp dist/C6-zigprobe-gravar-pelo-Mac-0x0.bin "$P/3-SD-raiz/zigbee/c6/zigprobe-completo-0x0.bin"
-          cp dist/C6-zigrouter-teste-0x1A0000.bin "$P/3-SD-raiz/zigbee/c6/zigrouter-teste-0x1A0000.bin"
+          cp dist/C6-zigrouter-0x1A0000.bin "$P/3-SD-raiz/zigbee/c6/zigrouter-0x1A0000.bin"
           cp README.md "$P/"
           (cd pkg && zip -qr ../dist/zigbee-field-v$V.zip zigbee-field-v$V)
           (cd dist && sha256sum *.bin > SHA256SUMS.txt)
@@ -95,7 +113,7 @@ jobs:
             gh release upload "$TAG" dist/* --clobber
           else
             gh release create "$TAG" dist/* --title "Zigbee Field v${VERSION}" \
-              --notes "Build ${GITHUB_SHA::7} (run ${GITHUB_RUN_NUMBER}). CARDPUTER-zigbee-field.bin: instale pelo Launcher (SD ou OTA da WebUI). CARDPUTER-zigbee-field-completo-esptool-0x0.bin: so pelo esptool em 0x0, substitui o Launcher. C6-zigprobe-*.bin: grave no XIAO C6 pelo Mac (esptool-js, 0x0) ou pelo Cardputer (tela SIST). C6-zigrouter-teste: app de teste no slot do router (0x1A0000). Da v0.5 em diante o Cardputer baixa tudo sozinho (SIST, u/d)."
+              --notes "Build ${GITHUB_SHA::7} (run ${GITHUB_RUN_NUMBER}). CARDPUTER-zigbee-field.bin: instale pelo Launcher (SD ou OTA da WebUI). CARDPUTER-zigbee-field-completo-esptool-0x0.bin: so pelo esptool em 0x0, substitui o Launcher. C6-zigprobe-*.bin: grave no XIAO C6 pelo Mac (esptool-js, 0x0) ou pelo Cardputer (tela SIST). C6-zigrouter-completo-0x0.bin: C6 que vai ser router (liga no ZigRouter; a sonda fica no outro slot). C6-zigrouter-0x1A0000.bin: so o app do router (o Cardputer grava pela SIST). Da v0.5 em diante o Cardputer baixa tudo sozinho (SIST, u/d)."
           fi
 
       - name: Guarda binarios no branch builds (para analise)
