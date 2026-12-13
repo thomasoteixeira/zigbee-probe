@@ -46,7 +46,12 @@
  *   PING
  * Comandos podem vir com "*XX" no fim (mesmo checksum); se vier errado, ERR,ck.
  *
- * Transportes: UART (cabo no header/Grove do Cardputer) e ESP-NOW (broadcast).
+ * Transportes: UART (cabo no header/Grove do Cardputer), USB-Serial-JTAG
+ * (computador ou o Dial como USB Host CDC-ACM; v0.7.1) e ESP-NOW (broadcast).
+ * Comando pelo USB vale igual ao do cabo: *XX opcional, o primeiro desliga o
+ * ESP-NOW (menos ENOW/WCH) e a resposta sai nos dois (UART e USB). DTR/RTS
+ * nao sao tratados pelo firmware: so o hardware/ROM reage a eles (reset e
+ * modo de gravacao pelo USB continuam funcionando).
  * O C6 liga com ESP-NOW no canal Wi-Fi 1. O Cardputer depois pede WCH para o
  * canal Wi-Fi que ele monitora (13 para Zigbee 25). Sem keepalive por 12 s o
  * C6 volta sozinho para o canal 1. O primeiro comando que chega pela UART
@@ -87,12 +92,13 @@
 #include "esp_netif.h"
 #include "esp_coexist.h"
 #include "driver/usb_serial_jtag.h"
+#include "driver/usb_serial_jtag_vfs.h"
 #include "esp_ota_ops.h"
 #include "esp_partition.h"
 #include "soc/soc.h"
 #include "soc/lp_aon_reg.h"
 
-#define FW_VER      "0.6.0"
+#define FW_VER      "0.7.1"
 #define LINK_UART   UART_NUM_1
 #define LINK_TX     16      /* XIAO D6 */
 #define LINK_RX     17      /* XIAO D7 */
@@ -120,6 +126,7 @@ static volatile bool     s_busy;     /* durante survey/ED */
 static volatile bool     s_scanning; /* durante SCAN: so beacons */
 static volatile uint32_t s_air_win;  /* us de ar no ultimo segundo */
 static bool s_echo;
+static bool s_usb_ok;      /* driver do USB-Serial-JTAG instalado */
 static uint8_t s_mac_seq = 0x5a;
 
 /* ultimo sinal de vida de cada lado (us, esp_timer) */
@@ -186,7 +193,8 @@ static void enow_send_ack(uint8_t seq)
 static void out_uart(const char *s, int n)
 {
     uart_write_bytes(LINK_UART, s, n);
-    if (s_echo || usb_serial_jtag_is_connected()) { fwrite(s, 1, n, stdout); fflush(stdout); }
+    /* USB: escrita direta no driver, sem esperar (host que nao le nao trava a sonda) */
+    if (s_usb_ok && (s_echo || usb_serial_jtag_is_connected())) usb_serial_jtag_write_bytes(s, n, 0);
 }
 
 /* dest: 1 = cabo/USB, 2 = ESP-NOW, 3 = os dois */
@@ -823,33 +831,45 @@ static void handle_cmd(char *line)
     }
 }
 
+/* monta linhas de comando; src 0 = UART (D6/D7), 1 = USB-Serial-JTAG */
+static void cmd_feed(int src, const uint8_t *b, int n)
+{
+    static char line[2][48];
+    static int pos[2];
+    for (int i = 0; i < n; i++) {
+        char c = b[i];
+        if (c == '\n' || c == '\r') {
+            line[src][pos[src]] = 0;
+            if (pos[src]) {
+                s_last_uart_cmd = esp_timer_get_time();
+                if (!s_uart_seen) {
+                    s_uart_seen = true;
+                    /* tem cabo/USB: radio todo para o Zigbee (o teste A/B religa com ENOW ON) */
+                    if (strncmp(line[src], "ENOW", 4) != 0 && strncmp(line[src], "WCH", 3) != 0) enow_down();
+                }
+                handle_cmd(line[src]);
+            }
+            pos[src] = 0;
+        } else if (pos[src] < (int)sizeof(line[0]) - 1) {
+            line[src][pos[src]++] = c;
+        }
+    }
+}
+
 static void cmd_task(void *arg)
 {
-    char line[48];
     enow_cmd_t qc;
-    int pos = 0;
-    uint8_t c;
+    uint8_t b[64];
     for (;;) {
         if (xQueueReceive(s_cmdq, &qc, 0) == pdTRUE) {
             enow_send_ack(qc.seq);           /* confirma antes de executar (survey demora) */
             if (!qc.dup) handle_cmd(qc.txt);
         }
-        if (uart_read_bytes(LINK_UART, &c, 1, pdMS_TO_TICKS(20)) == 1) {
-            if (c == '\n' || c == '\r') {
-                line[pos] = 0;
-                if (pos) {
-                    s_last_uart_cmd = esp_timer_get_time();
-                    if (!s_uart_seen) {
-                        s_uart_seen = true;
-                        /* tem cabo: radio todo para o Zigbee (o teste A/B religa com ENOW ON) */
-                        if (strncmp(line, "ENOW", 4) != 0 && strncmp(line, "WCH", 3) != 0) enow_down();
-                    }
-                    handle_cmd(line);
-                }
-                pos = 0;
-            } else if (pos < (int)sizeof(line) - 1) {
-                line[pos++] = c;
-            }
+        int n = uart_read_bytes(LINK_UART, b, sizeof(b), pdMS_TO_TICKS(10));
+        if (n > 0) cmd_feed(0, b, n);
+        if (s_usb_ok) {
+            n = usb_serial_jtag_read_bytes(b, sizeof(b), 0);
+            if (n > 0) cmd_feed(1, b, n);
         }
     }
 }
@@ -906,6 +926,14 @@ void app_main(void)
     uart_driver_install(LINK_UART, 1024, 8192, 0, NULL, 0);
     uart_param_config(LINK_UART, &uc);
     uart_set_pin(LINK_UART, LINK_TX, LINK_RX, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE);
+
+    /* USB-Serial-JTAG com driver: comandos tambem pelo USB (Dial/computador).
+       O console (ESP_LOG) passa a usar o mesmo driver para nao disputar a FIFO. */
+    usb_serial_jtag_driver_config_t uj = { .tx_buffer_size = 4096, .rx_buffer_size = 512 };
+    if (usb_serial_jtag_driver_install(&uj) == ESP_OK) {
+        usb_serial_jtag_vfs_use_driver();
+        s_usb_ok = true;
+    }
 
     s_rxq = xQueueCreate(64, sizeof(rx_item_t));
     s_cmdq = xQueueCreate(8, sizeof(enow_cmd_t));

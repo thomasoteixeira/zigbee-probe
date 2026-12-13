@@ -133,6 +133,8 @@ Para escolher onde instalar um router novo: o ponto bom é **antes** do buraco, 
 
 ## Protocolo C6 → Cardputer (texto; cabo 460800 8N1 ou ESP-NOW)
 
+Desde a v0.7.1 o C6 também aceita os comandos pelo **USB** (computador ou o Dial): mesma sintaxe do cabo, resposta no USB e no cabo. O primeiro comando pelo cabo ou USB desliga o ESP-NOW (menos `ENOW`/`WCH`).
+
 Toda linha termina em `*XX` (XOR dos caracteres antes do `*`, em hex). Linha com checksum errado é descartada e contada na tela LINK. Os comandos do Cardputer também vão com `*XX`.
 
 ```
