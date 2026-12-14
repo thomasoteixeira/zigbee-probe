@@ -6,6 +6,8 @@ on:
     paths:
       - "c6-probe/**"
       - "c6-router/**"
+      - "z2m/**"
+      - "ha/**"
       - "cardputer/**"
       - "sd/**"
       - "VERSION"
@@ -95,6 +97,10 @@ jobs:
           cp dist/C6-zigprobe-gravar-pelo-Mac-0x0.bin "$P/3-SD-raiz/zigbee/c6/zigprobe-completo-0x0.bin"
           cp dist/C6-zigrouter-0x1A0000.bin "$P/3-SD-raiz/zigbee/c6/zigrouter-0x1A0000.bin"
           cp README.md "$P/"
+          # converter do Z2M e cartao do HA para o ZigRouter
+          mkdir -p "$P/4-Z2M-e-HA"
+          cp z2m/zigrouter.mjs ha/zigrouter-card.yaml "$P/4-Z2M-e-HA/"
+          cp z2m/zigrouter.mjs dist/
           (cd pkg && zip -qr ../dist/zigbee-field-v$V.zip zigbee-field-v$V)
           (cd dist && sha256sum *.bin > SHA256SUMS.txt)
           ls -la dist

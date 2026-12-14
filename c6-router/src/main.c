@@ -13,12 +13,31 @@
  * imprime chave nenhuma.
  *
  * Zigbee (endpoint 1, Range Extender): Basic (fabricante "TH", modelo
- * "ZigRouter-C6", versao no swBuildId), Identify (LED pisca) e Temperature
- * Measurement com a temperatura do chip (reporta sozinho).
+ * "ZigRouter-C6", versao no swBuildId), Identify (LED pisca), Temperature
+ * Measurement com a temperatura do chip (reporta sozinho) e, desde a v0.8, o
+ * cluster proprio 0xFC10 com o atributo 0x0000 "status" (octet string, 22
+ * bytes, little endian), reportado ao coordenador a cada 60 s:
+ *   0 versao(1) 1 vizinhos 2 routers 3 filhos 4 melhor_lqi 5 lqi_coord
+ *   6-7 proximo_salto_ate_o_coord (0xffff = sem rota) 8 custo_do_salto (0 = ?)
+ *   9 ping_ok_% (255 = sem dados) 10-11 ping_ms 12-13 erros_nwk 14 nota
+ *   15-18 uptime_s 19 tx_dBm 20 antena(1 = EXT) 21 routers_fortes(LQI>=150)
+ * O converter externo do Z2M (z2m/zigrouter.mjs) abre isso em sensores.
+ * Mgmt_Lqi e Mgmt_Rtg (networkmap com rotas) sao respondidos pela pilha.
+ *
+ * Ping: a cada 30 s um IEEE_addr_req ao coordenador; guarda os 10 ultimos
+ * (sucesso e latencia).
+ *
+ * Nota de candidato (0-100), para escolher onde instalar:
+ *   40 ligacao a malha: melhor LQI de router/coord (60 -> 0, 200 -> 40)
+ *   30 redundancia: 10 por router/coord com LQI >= 150 (max 3)
+ *   20 ping ao coordenador: 20 x sucesso, menos ate 10 se a media > 100 ms
+ *   10 custo do proximo salto ate o coord: custo 1 -> 10 ... 7 -> 0
+ *   >=75 OTIMO, 50-74 BOM, 30-49 FRACO, <30 RUIM
  *
  * Cabo (UART1 em D6=TX/D7=RX, 460800 8N1) e USB, linhas com "*XX":
- *   Z,ver,estado,ch,pan,short,txdbm,ant,viz,routers,filhos,melhor_lqi,temp_dC,uptime_s,nlme,saidas
- *       a cada 1 s; estado = init|busca|rede
+ *   Z,ver,estado,ch,pan,short,txdbm,ant,viz,routers,filhos,melhor_lqi,temp_dC,uptime_s,nlme,saidas,
+ *     ping_n,ping_ok%,ping_ms,prox_salto,custo,lqi_coord,nota
+ *       a cada 1 s; estado = init|busca|rede (os 7 ultimos campos sao da v0.8)
  *   V,short,ieee,tipo,rel,lqi,rssi,custo,idade
  *       tabela de vizinhos a cada 10 s (e com o comando NBR); tipo C/R/E,
  *       rel P(pai) F(filho) I(irmao) N(nenhum) A(ex-filho)
@@ -57,7 +76,7 @@
 #include "esp_zigbee_core.h"
 #include "ha/esp_zigbee_ha_standard.h"
 
-#define FW_VER      "0.6.0"
+#define FW_VER      "0.8.0"
 #define LINK_UART   UART_NUM_1
 #define LINK_TX     16      /* XIAO D6 */
 #define LINK_RX     17      /* XIAO D7 */
@@ -71,6 +90,12 @@
 #define TX_DBM      20
 #define HOME_CH     25      /* Araruama: procura aqui primeiro */
 #define MAX_NBR     48
+#define CL_TH       0xFC10  /* cluster proprio: telemetria do ZigRouter */
+#define ATTR_STATUS 0x0000  /* octet string com o pacote de estado (v1) */
+#define ST_LEN      22
+#define REPORT_S    60      /* report do estado ao coordenador */
+#define PING_S      30      /* ping (ZDO IEEE_addr_req) ao coordenador */
+#define PING_N      10      /* janela de pings para % e latencia */
 
 static const char *TAG = "zigrouter";
 
@@ -83,6 +108,53 @@ static volatile uint32_t s_nlme, s_leaves;
 static volatile int16_t s_temp_dc = 0x7fff;   /* decimos de grau */
 static uint8_t s_ant_ext = 1;                 /* antena externa por padrao (U.FL) */
 static temperature_sensor_handle_t s_tsens;
+
+/* ping ao coordenador */
+static uint8_t  s_ping_ok[PING_N];
+static uint16_t s_ping_ms[PING_N];
+static int      s_ping_cnt, s_ping_idx;
+static volatile bool s_ping_pending;
+static uint32_t s_ping_seq;
+static int64_t  s_ping_t0;
+static bool     s_ping_started;
+
+static void ping_record(bool ok, uint32_t ms)
+{
+    s_ping_ok[s_ping_idx] = ok;
+    s_ping_ms[s_ping_idx] = ms > 65535 ? 65535 : ms;
+    s_ping_idx = (s_ping_idx + 1) % PING_N;
+    if (s_ping_cnt < PING_N) s_ping_cnt++;
+}
+
+static void ping_cb(esp_zb_zdp_status_t st, esp_zb_zdo_ieee_addr_rsp_t *resp, void *ctx)
+{
+    if ((uint32_t)(uintptr_t)ctx != s_ping_seq || !s_ping_pending) return;   /* resposta atrasada */
+    s_ping_pending = false;
+    ping_record(st == ESP_ZB_ZDP_STATUS_SUCCESS, (uint32_t)((esp_timer_get_time() - s_ping_t0) / 1000));
+}
+
+/* roda no contexto da pilha (scheduler alarm) */
+static void ping_tick(uint8_t arg)
+{
+    if (s_ping_pending) { s_ping_pending = false; ping_record(false, 0); }   /* sem resposta em 30 s */
+    if (s_state == 2) {
+        esp_zb_zdo_ieee_addr_req_param_t rq = {
+            .dst_nwk_addr = 0x0000, .addr_of_interest = 0x0000, .request_type = 0, .start_index = 0,
+        };
+        s_ping_seq++;
+        s_ping_t0 = esp_timer_get_time();
+        s_ping_pending = true;
+        esp_zb_zdo_ieee_addr_req(&rq, ping_cb, (void *)(uintptr_t)s_ping_seq);
+    }
+    esp_zb_scheduler_alarm(ping_tick, 0, PING_S * 1000);
+}
+
+static void ping_start(void)
+{
+    if (s_ping_started) return;
+    s_ping_started = true;
+    esp_zb_scheduler_alarm(ping_tick, 0, 5000);
+}
 
 /* ---------------------------------------------------------------- saida */
 static void outf(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
@@ -167,6 +239,7 @@ void esp_zb_app_signal_handler(esp_zb_app_signal_t *sig)
             esp_zb_bdb_start_top_level_commissioning(ESP_ZB_BDB_MODE_NETWORK_STEERING);
         } else {
             s_state = 2;
+            ping_start();
             outf("OK,ZB voltou para a rede ch %u pan %04x short %04x", esp_zb_get_current_channel(),
                  esp_zb_get_pan_id(), esp_zb_get_short_address());
         }
@@ -175,6 +248,7 @@ void esp_zb_app_signal_handler(esp_zb_app_signal_t *sig)
         if (st == ESP_OK) {
             s_state = 2;
             apply_tx_power();
+            ping_start();
             outf("OK,ZB entrou na rede ch %u pan %04x short %04x", esp_zb_get_current_channel(),
                  esp_zb_get_pan_id(), esp_zb_get_short_address());
         } else {
@@ -240,6 +314,12 @@ static void zb_task(void *arg)
     esp_zb_cluster_list_add_identify_cluster(cl, esp_zb_identify_cluster_create(&icfg), ESP_ZB_ZCL_CLUSTER_SERVER_ROLE);
     esp_zb_cluster_list_add_temperature_meas_cluster(cl, esp_zb_temperature_meas_cluster_create(&tcfg),
                                                      ESP_ZB_ZCL_CLUSTER_SERVER_ROLE);
+    /* telemetria propria: octet string (1o byte = tamanho) */
+    static uint8_t st0[ST_LEN + 1] = {ST_LEN, 1};
+    esp_zb_attribute_list_t *th = esp_zb_zcl_attr_list_create(CL_TH);
+    esp_zb_custom_cluster_add_custom_attr(th, ATTR_STATUS, ESP_ZB_ZCL_ATTR_TYPE_OCTET_STRING,
+                                          ESP_ZB_ZCL_ATTR_ACCESS_READ_ONLY | ESP_ZB_ZCL_ATTR_ACCESS_REPORTING, st0);
+    esp_zb_cluster_list_add_custom_cluster(cl, th, ESP_ZB_ZCL_CLUSTER_SERVER_ROLE);
     esp_zb_ep_list_t *eps = esp_zb_ep_list_create();
     esp_zb_endpoint_config_t ec = {
         .endpoint = EP,
@@ -345,10 +425,85 @@ static void telem_task(void *arg)
         }
 
         int n = nbr_read();
-        int routers = 0, kids = 0, best = 0;
+        int routers = 0, kids = 0, best = 0, strong = 0, coord_lqi = 0;
         for (int i = 0; i < n; i++) {
-            if (s_nbr[i].type <= 1) { routers++; if (s_nbr[i].lqi > best) best = s_nbr[i].lqi; }
+            if (s_nbr[i].type <= 1) {
+                routers++;
+                if (s_nbr[i].lqi > best) best = s_nbr[i].lqi;
+                if (s_nbr[i].lqi >= 150) strong++;
+            }
+            if (s_nbr[i].sa == 0x0000) coord_lqi = s_nbr[i].lqi;
             if (s_nbr[i].rel == 1) kids++;
+        }
+
+        /* proximo salto ate o coordenador e o custo desse link */
+        uint16_t nh = 0xffff;
+        if (s_state == 2 && esp_zb_lock_acquire(pdMS_TO_TICKS(500))) {
+            esp_zb_nwk_info_iterator_t it = ESP_ZB_NWK_INFO_ITERATOR_INIT;
+            esp_zb_nwk_route_info_t ri;
+            while (esp_zb_nwk_get_next_route(&it, &ri) == ESP_OK) {
+                if (ri.dest_addr == 0x0000 && ri.flags.status == ESP_ZB_NWK_ROUTE_STATE_ACTIVE) { nh = ri.next_hop_addr; break; }
+            }
+            esp_zb_lock_release();
+        }
+        if (nh == 0xffff && coord_lqi) nh = 0x0000;   /* coordenador e vizinho: vai direto */
+        int cost = 0;
+        for (int i = 0; i < n; i++) if (s_nbr[i].sa == nh) cost = s_nbr[i].cost;
+
+        /* ping */
+        int pn = s_ping_cnt, pok = 0;
+        uint32_t pms = 0;
+        for (int i = 0; i < pn; i++) if (s_ping_ok[i]) { pok++; pms += s_ping_ms[i]; }
+        int ok_pct = pn ? pok * 100 / pn : 255;
+        uint32_t avg_ms = pok ? pms / pok : 0;
+
+        /* nota de candidato 40/30/20/10 */
+        int sc = 0;
+        if (s_state == 2) {
+            int a = best <= 60 ? 0 : best >= 200 ? 40 : (best - 60) * 40 / 140;
+            int b = 10 * (strong > 3 ? 3 : strong);
+            int c = 0;
+            if (pn) {
+                c = 20 * pok / pn;
+                if (avg_ms > 100) c -= (int)((avg_ms - 100) / 40 > 10 ? 10 : (avg_ms - 100) / 40);
+                if (c < 0) c = 0;
+            }
+            int d = (cost >= 1 && cost <= 7) ? 10 * (7 - cost) / 6 : 0;
+            sc = a + b + c + d;
+        }
+
+        /* report do estado ao coordenador */
+        static int64_t last_rep = 0;
+        if (s_state == 2 && now - last_rep > REPORT_S * 1000000LL) {
+            last_rep = now;
+            uint8_t st[ST_LEN + 1];
+            uint32_t up = (uint32_t)(now / 1000000);
+            uint32_t nl = s_nlme > 65535 ? 65535 : s_nlme;
+            int8_t txp = 0;
+            st[0] = ST_LEN;
+            uint8_t *q = st + 1;
+            q[0] = 1;
+            q[1] = n < 0 ? 0 : n; q[2] = routers; q[3] = kids; q[4] = best; q[5] = coord_lqi;
+            q[6] = nh & 0xff; q[7] = nh >> 8; q[8] = cost;
+            q[9] = ok_pct; q[10] = avg_ms & 0xff; q[11] = (avg_ms >> 8) & 0xff;
+            q[12] = nl & 0xff; q[13] = nl >> 8; q[14] = sc;
+            q[15] = up & 0xff; q[16] = (up >> 8) & 0xff; q[17] = (up >> 16) & 0xff; q[18] = up >> 24;
+            q[20] = s_ant_ext; q[21] = strong;
+            if (esp_zb_lock_acquire(pdMS_TO_TICKS(500))) {
+                esp_zb_get_tx_power(&txp);
+                q[19] = (uint8_t)txp;
+                esp_zb_zcl_set_attribute_val(EP, CL_TH, ESP_ZB_ZCL_CLUSTER_SERVER_ROLE, ATTR_STATUS, st, false);
+                esp_zb_zcl_report_attr_cmd_t r = {0};
+                r.zcl_basic_cmd.dst_addr_u.addr_short = 0x0000;
+                r.zcl_basic_cmd.dst_endpoint = 1;
+                r.zcl_basic_cmd.src_endpoint = EP;
+                r.address_mode = ESP_ZB_APS_ADDR_MODE_16_ENDP_PRESENT;
+                r.clusterID = CL_TH;
+                r.direction = ESP_ZB_ZCL_CMD_DIRECTION_TO_CLI;
+                r.attributeID = ATTR_STATUS;
+                esp_zb_zcl_report_attr_cmd_req(&r);
+                esp_zb_lock_release();
+            }
         }
         uint8_t ch = 0;
         uint16_t pan = 0xffff, sa = 0xffff;
@@ -362,9 +517,11 @@ static void telem_task(void *arg)
             esp_zb_get_tx_power(&tx);
             esp_zb_lock_release();
         }
-        outf("Z," FW_VER ",%s,%u,%04x,%04x,%d,%s,%d,%d,%d,%d,%d,%" PRIu32 ",%" PRIu32 ",%" PRIu32,
+        outf("Z," FW_VER ",%s,%u,%04x,%04x,%d,%s,%d,%d,%d,%d,%d,%" PRIu32 ",%" PRIu32 ",%" PRIu32
+             ",%d,%d,%" PRIu32 ",%04x,%d,%d,%d",
              stn[s_state], ch, pan, sa, tx, s_ant_ext ? "EXT" : "INT", n < 0 ? 0 : n, routers, kids, best,
-             s_temp_dc, (uint32_t)(now / 1000000), s_nlme, s_leaves);
+             s_temp_dc, (uint32_t)(now / 1000000), s_nlme, s_leaves,
+             pn, ok_pct == 255 ? -1 : ok_pct, avg_ms, nh, cost, coord_lqi, sc);
         if (n > 0 && (s_want_nbr || now - last_v > 10000000)) {
             last_v = now;
             s_want_nbr = false;

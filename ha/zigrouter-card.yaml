@@ -1,0 +1,44 @@
+# Cartao do Home Assistant para um ZigRouter (v0.8+).
+# Troque "zigrouter_sala" pelo friendly name do router no Z2M (minusculo, _ no lugar de espaco).
+# Painel > Editar > Adicionar cartao > Manual > colar.
+type: vertical-stack
+cards:
+  - type: gauge
+    name: Nota do ponto
+    entity: sensor.zigrouter_sala_candidate_score
+    min: 0
+    max: 100
+    severity:
+      green: 75
+      yellow: 50
+      red: 0
+  - type: entities
+    title: ZigRouter sala
+    entities:
+      - entity: sensor.zigrouter_sala_best_lqi
+        name: Melhor LQI de router vizinho
+      - entity: sensor.zigrouter_sala_strong_routers
+        name: Routers fortes (LQI >= 150)
+      - entity: sensor.zigrouter_sala_coordinator_lqi
+        name: LQI do coordenador
+      - entity: sensor.zigrouter_sala_next_hop
+        name: Proximo salto ate o coordenador
+      - entity: sensor.zigrouter_sala_next_hop_cost
+        name: Custo do salto (1 melhor, 7 pior)
+      - entity: sensor.zigrouter_sala_ping_success
+        name: Ping ao coordenador
+      - entity: sensor.zigrouter_sala_ping_latency
+        name: Latencia do ping
+      - entity: sensor.zigrouter_sala_children
+        name: Filhos
+      - entity: sensor.zigrouter_sala_nwk_errors
+        name: Erros de rede desde o boot
+      - entity: sensor.zigrouter_sala_temperature
+        name: Temperatura do chip
+  - type: history-graph
+    title: 24 h
+    hours_to_show: 24
+    entities:
+      - entity: sensor.zigrouter_sala_candidate_score
+      - entity: sensor.zigrouter_sala_ping_success
+      - entity: sensor.zigrouter_sala_best_lqi

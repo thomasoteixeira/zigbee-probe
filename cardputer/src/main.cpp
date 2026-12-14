@@ -40,7 +40,7 @@
 #include "espflash.h"
 #include "ghupdate.h"
 
-#define APP_VER "0.7.0"
+#define APP_VER "0.8.0"
 
 // ---------------------------------------------------------------- config
 static uint8_t  g_channel = 25;
@@ -98,6 +98,9 @@ static String g_rtState = "-", g_rtAnt = "?";
 static int g_rtCh = 0, g_rtTx = 0, g_rtNv = 0, g_rtRouters = 0, g_rtKids = 0, g_rtBest = 0, g_rtTemp = 0;
 static uint16_t g_rtPan = 0xffff, g_rtShort = 0xffff;
 static uint32_t g_rtUp = 0, g_rtNlme = 0, g_rtLeaves = 0, g_rtLastZ = 0, g_rtSnap = 0;
+// v0.8: ping ao coordenador, proximo salto, nota de candidato
+static int g_rtPingN = 0, g_rtPingOk = -1, g_rtPingMs = 0, g_rtCost = 0, g_rtCoordLqi = 0, g_rtScore = -1;
+static uint16_t g_rtNextHop = 0xffff;
 static int g_c6Wch = 0;                     // canal Wi-Fi que o C6 diz estar usando
 static String g_nState = "?";
 static uint32_t g_nTx = 0, g_nTxErr = 0;
@@ -684,9 +687,9 @@ static void handleLine(char *line) {
     g_rawFile.print(',');
     g_rawFile.println(line);
   }
-  char *f[18];
+  char *f[24];
   if (!line[0]) return;
-  int n = splitCsv(line, f, 18);
+  int n = splitCsv(line, f, 24);
   char t = f[0][0];
   if (t == 'H' && n >= 7) {
     g_probeVer = f[1];
@@ -793,6 +796,15 @@ static void handleLine(char *line) {
     g_rtUp = strtoul(f[13], nullptr, 10);
     g_rtNlme = strtoul(f[14], nullptr, 10);
     g_rtLeaves = strtoul(f[15], nullptr, 10);
+    if (n >= 23) {   // ZigRouter v0.8+
+      g_rtPingN = atoi(f[16]);
+      g_rtPingOk = atoi(f[17]);
+      g_rtPingMs = atoi(f[18]);
+      g_rtNextHop = strtoul(f[19], nullptr, 16);
+      g_rtCost = atoi(f[20]);
+      g_rtCoordLqi = atoi(f[21]);
+      g_rtScore = atoi(f[22]);
+    }
     g_lastHb = g_rtLastZ = millis();
   } else if (t == 'V' && n >= 9) {
     // V,short,ieee,tipo,rel,lqi,rssi,custo,idade
@@ -2243,6 +2255,8 @@ static void rtSorted(std::vector<RtNbr> &out) {
   });
 }
 
+static const char *rtScoreName(int s) { return s >= 75 ? "OTIMO" : s >= 50 ? "BOM" : s >= 30 ? "FRACO" : "RUIM"; }
+
 static void drawRouter() {
   drawHeader("ROUTER");
   if (!g_isRouter) {
@@ -2269,13 +2283,37 @@ static void drawRouter() {
   canvas.printf("melhor LQI %d", g_rtBest);
   canvas.setTextColor(TFT_LIGHTGREY);
   canvas.printf("  routers %d filhos %d nlme %lu", g_rtRouters, g_rtKids, (unsigned long)g_rtNlme);
+  // v0.8: nota do ponto, ping e proximo salto
+  canvas.setCursor(3, 45);
+  if (g_rtScore >= 0 && g_rtState == "rede") {
+    canvas.setTextColor(scoreColor(g_rtScore));
+    canvas.printf("NOTA %d %s", g_rtScore, rtScoreName(g_rtScore));
+    canvas.setTextColor(TFT_LIGHTGREY);
+    if (g_rtPingN < 3) canvas.print(" (aguarde pings)");
+    else canvas.printf(" ping %d%% %dms", g_rtPingOk, g_rtPingMs);
+  } else {
+    canvas.setTextColor(TFT_DARKGREY);
+    canvas.print(g_rtScore < 0 ? "nota: router v0.8+ mostra aqui" : "nota: depois de entrar na rede");
+  }
+  canvas.setCursor(3, 55);
+  canvas.setTextColor(TFT_LIGHTGREY);
+  if (g_rtNextHop == 0xffff) canvas.print("ate o coord: sem rota ainda");
+  else if (g_rtNextHop == 0) canvas.printf("ate o coord: direto (LQI %d)", g_rtCoordLqi);
+  else {
+    RtNbr tmp = {};
+    tmp.sa = g_rtNextHop;
+    for (auto &x : g_rtNbr) if (x.sa == g_rtNextHop) tmp = x;
+    String l = rtLabel(tmp);
+    if (l.length() > 18) l = l.substring(0, 18);
+    canvas.printf("via %s custo %d", l.c_str(), g_rtCost);
+  }
   std::vector<RtNbr> v;
   rtSorted(v);
-  g_rtTop = std::max(0, std::min(g_rtTop, (int)v.size() - 7));
+  g_rtTop = std::max(0, std::min(g_rtTop, (int)v.size() - 5));
   canvas.setTextColor(TFT_DARKGREY);
-  canvas.setCursor(3, 46);
+  canvas.setCursor(3, 66);
   canvas.print("vizinho          t r  LQI rssi c");
-  int y = 56;
+  int y = 76;
   for (int k = g_rtTop; k < (int)v.size() && y < 122; k++, y += 10) {
     const RtNbr &x = v[k];
     canvas.setTextColor(x.lqi >= 150 ? TFT_GREEN : x.lqi >= 90 ? TFT_YELLOW : TFT_RED);
@@ -2286,7 +2324,7 @@ static void drawRouter() {
   }
   if (v.empty()) {
     canvas.setTextColor(TFT_DARKGREY);
-    canvas.setCursor(3, 58);
+    canvas.setCursor(3, 78);
     canvas.print("(vizinhos chegam a cada 10 s)");
   }
   drawFooter("ENTER grava  n viz  e antena  ;. rola");
@@ -2300,10 +2338,12 @@ static void rtSave() {
   String pt = g_pt.empty() ? String("") : g_pt[std::min(g_ptSel, (int)g_pt.size() - 1)].loc;
   pt.replace(",", " ");
   const char *hdr = "session,snap,ms,point,router,state,ch,tx,ant,best_lqi,routers,children,nlme,"
+                    "score,ping_n,ping_ok,ping_ms,next_hop,next_hop_cost,coord_lqi,"
                     "nbr,ieee,label,type,rel,lqi,rssi,cost,age";
   String base = String(g_session) + "," + g_rtSnap + "," + millis() + "," + pt + "," + String(g_rtShort, HEX) + "," +
                 g_rtState + "," + g_rtCh + "," + g_rtTx + "," + g_rtAnt + "," + g_rtBest + "," + g_rtRouters + "," +
-                g_rtKids + "," + g_rtNlme;
+                g_rtKids + "," + g_rtNlme + "," + g_rtScore + "," + g_rtPingN + "," + g_rtPingOk + "," + g_rtPingMs + "," +
+                String(g_rtNextHop, HEX) + "," + g_rtCost + "," + g_rtCoordLqi;
   if (v.empty()) appendLine("/zigbee/router_nbr.csv", hdr, base + ",,,,,,,,,");
   for (auto &x : v) {
     char ie[20];
@@ -2362,7 +2402,7 @@ static void menuRows(std::vector<MenuRow> &r) {
     r.push_back({'l', "Ao vivo", String(liveCount()) + " disp", TFT_LIGHTGREY});
     if (!g_isRouter) r.push_back({'r', "Router", "C6 e sonda", TFT_DARKGREY});
     else if (g_rtState == "rede")
-      r.push_back({'r', "Router", String("rede LQI ") + g_rtBest,
+      r.push_back({'r', "Router", g_rtScore >= 0 ? String("nota ") + g_rtScore + " LQI " + g_rtBest : String("rede LQI ") + g_rtBest,
                    g_rtBest >= 150 ? (uint16_t)TFT_GREEN : g_rtBest >= 90 ? (uint16_t)TFT_YELLOW : (uint16_t)TFT_RED});
     else r.push_back({'r', "Router", g_rtState, TFT_YELLOW});
     r.push_back({'i', "Interferencia", g_edLastP50 > -128 ? String("ED ") + g_edLastP50 + " dBm" : String("canais 11-26"),

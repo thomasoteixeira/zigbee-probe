@@ -1,4 +1,4 @@
-# TH Zigbee Field Analyzer — v0.7
+# TH Zigbee Field Analyzer — v0.8
 
 Diagnóstico da rede Zigbee de Araruama com **Cardputer ADV + Seeed XIAO ESP32-C6**.
 
@@ -87,6 +87,15 @@ Router Zigbee de verdade para o XIAO C6 (esp-zigbee-sdk 1.6, pilha ZBOSS), feito
 - **Sair da rede:** segure o BOOT do C6 por 5 s (ou `RESET ZB` pelo cabo). Ele volta a procurar.
 - **Tela ROUTER** (Cardputer pelo cabo D6/D7/GND): estado, canal, endereço, TX, antena, temperatura, e a tabela de **vizinhos com LQI/RSSI/custo**, routers primeiro (nome vindo do `devices.csv`). Verde ≥ 150, amarelo ≥ 90, vermelho abaixo. `e` troca a antena (fica gravado no C6), `n` pede os vizinhos agora, **ENTER grava um retrato** em `router_nbr.csv` com o ponto escolhido em Medir ponto.
 - Para escolher onde instalar: ligue o router no ponto candidato, espere 1–2 min e grave o retrato. Bom ponto = vários routers com LQI alto, de preferência o coordenador ou outro C6 entre eles.
+- **v0.8 — instrumentado:** a cada 30 s o router faz um *ping* ao coordenador (pedido ZDO) e guarda os 10 últimos; descobre o próximo salto até o coordenador e o custo desse link; calcula a **nota do ponto** e manda tudo ao Z2M a cada 60 s (1 mensagem/min).
+- **Nota do ponto (0–100):** 40 pela ligação à malha (melhor LQI de router/coordenador vizinho: 60 → 0, 200 → 40) + 30 de redundância (10 por router com LQI ≥ 150, máx. 3) + 20 de ping ao coordenador (sucesso, menos até 10 se a média passar de 100 ms) + 10 pelo custo do próximo salto (1 → 10 … 7 → 0). ≥ 75 ÓTIMO, 50–74 BOM, 30–49 FRACO, < 30 RUIM. A tela Router mostra a nota, o ping e "via <vizinho> custo N"; espere uns 2 min (3 pings) antes de confiar.
+- **Z2M e HA:** copie `4-Z2M-e-HA/zigrouter.mjs` (também está na release) para `/config/zigbee2mqtt/external_converters/`, reinicie o Z2M e dê *Reconfigure* no router. Ele vira um dispositivo suportado com sensores: nota, melhor LQI, routers fortes, LQI do coordenador, próximo salto e custo, ping (% e ms), filhos, erros de rede, uptime, TX, antena e temperatura. `zigrouter-card.yaml` é um cartão pronto para o painel (troque `zigrouter_sala` pelo nome do router). O router responde ao networkmap com rotas (Mgmt_Lqi e Mgmt_Rtg), ao contrário da maioria dos Tuya.
+
+#### Instalar um ZigRouter definitivo
+1. Grave `C6-zigrouter-completo-0x0.bin` no C6, ligue com antena externa numa fonte USB boa (5 V/1 A) e pareie (*Permit join*). Dê a ele um nome no Z2M (ex.: `zigrouter_sala`).
+2. Escolha o lugar: com o Cardputer pelo cabo, deixe 2–3 min em cada candidato e grave o retrato (ENTER). Prefira nota ≥ 75, ≥ 2 routers fortes e, de preferência, o coordenador ou outro C6 como próximo salto. Entre o buraco e a malha boa, mais perto da malha boa.
+3. Depois de instalado, acompanhe a nota e o ping no HA. Rode o networkmap (com rotas) à noite e compare a dependência de Tuya com a baseline.
+
 - Trocar de app (`APP PROBE`) não tira o router da rede: a rede fica na partição `zb_storage`, que a sonda não toca.
 
 **SD:** a pasta `zigbee/` (`devices.csv`, `config.txt`, `points.txt`) fica na raiz do cartão.
