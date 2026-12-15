@@ -108,6 +108,8 @@ O firmware existe para **resolver a rede Zigbee de Araruama**: descobrir onde (e
 - **v0.7.1 — comandos pelo USB no c6-probe** (para o Dial; publicada, falta testar em hardware).
 - **v0.8 — ZigRouter instrumentado e instalação** (publicada como v0.8.0, falta testar em hardware): vizinhos/LQI (Mgmt_Lqi), custo de rota, filhos, ping (sucesso/latência), nota de candidato 40/30/20/10; telemetria pelo próprio Zigbee (atributos próprios + converter externo no Z2M) → painel no HA e comparação contínua com a baseline.
 - **Depois/junto da v0.8, gradual — `core/` compartilhado com o DialOS** (ver seção Dial).
+- **WebUI no iPad (ideia discutida em 15/12/2026, adiada para depois dos testes da v0.8):** o AP do Cardputer no canal 13 sujaria a medição (Zigbee 25 = 2475 MHz). Se fizer: modo "análise" com AP no canal 1, fora da medição; páginas no SD (`/zigbee/www`, gz) + `/api/*.json`; telas: pontos baseline × depois, detalhe do ponto (airtime/routers), router, baixar CSVs e editar `points.txt`. Ao vivo só com o C6 no cabo (monitor do canal 13 desligado). Alternativa sem firmware: página HTML offline que abre os CSVs do SD.
+- Ideia pendente (v0.8.1, não aprovada): router ler comandos também pelo USB-Serial-JTAG (hoje router → sonda só pelo cabo UART ou regravando a imagem completa).
 - **Fora do caminho principal** (só se fizer falta): descoberta genérica de outras redes, sniffer com hex/PCAP, protocolo binário completo, modo CANAIS completo, WebUI no iPad, Dial.
 - Baseline lógica de topologia: rodar o networkmap do Z2M (com rotas) fora do horário de uso e guardar o resultado para medir a "dependência de Tuya" antes e depois de cada C6.
 
