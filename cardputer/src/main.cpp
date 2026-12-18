@@ -40,7 +40,7 @@
 #include "espflash.h"
 #include "ghupdate.h"
 
-#define APP_VER "0.8.0"
+#define APP_VER "0.9.1"
 
 // ---------------------------------------------------------------- config
 static uint8_t  g_channel = 25;
@@ -75,6 +75,9 @@ static const uint8_t ENOW_MAGIC[3] = {'Z', 'F', '2'};
 static const uint8_t ENOW_BCAST[6] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
 static const int ENOW_MEET_CH = 1;
 static StreamBufferHandle_t g_enowRx = nullptr;
+// v0.9.1: resposta da sonda na gravacao do slot do router pelo ESP-NOW
+static volatile uint8_t g_fwAckOp = 0, g_fwAckSt = 0;
+static volatile uint32_t g_fwAckOff = 0, g_fwAckN = 0;
 static bool g_enowOn = false;
 static int g_enowCh = ENOW_MEET_CH;
 static volatile uint32_t g_enowPk = 0;      // pacotes 'L' do C6
@@ -461,6 +464,15 @@ static void enowRecv(const esp_now_recv_info_t *info, const uint8_t *data, int l
   g_enowAny++;
   if (len < 5 || memcmp(data, ENOW_MAGIC, 3) != 0) return;
   if (data[3] == 'A') { g_ackSeq = data[4]; return; }
+  if (data[3] == 'F') {
+    if (len >= 11 && data[4] == 'a') {
+      g_fwAckOp = data[5];
+      g_fwAckSt = data[6];
+      g_fwAckOff = data[7] | (data[8] << 8) | (data[9] << 16) | ((uint32_t)data[10] << 24);
+      g_fwAckN++;
+    }
+    return;
+  }
   if (data[3] != 'L' || len < 7) return;
   if (!g_c6macOk) { memcpy(g_c6mac, info->src_addr, 6); g_c6macOk = true; }
   uint16_t seq = data[4] | (data[5] << 8);
@@ -2155,11 +2167,94 @@ static bool c6Sync(espflash::Flasher &fl, uint32_t ms) {
   return false;
 }
 
+// ---- v0.9.1: grava o slot do router (ota_1) sem cabo. A sonda recebe a
+// imagem pelo ESP-NOW e grava com esp_ota_*; esp_ota_end confere checksum e
+// SHA-256 antes de aceitar. Pacote "ZF2" 'F' op off32 dados (ver c6-probe).
+static void fwSend(uint8_t op, uint32_t off, const uint8_t *d, int n) {
+  uint8_t b[9 + 240];
+  memcpy(b, ENOW_MAGIC, 3);
+  b[3] = 'F'; b[4] = op;
+  b[5] = off; b[6] = off >> 8; b[7] = off >> 16; b[8] = off >> 24;
+  if (n > 0) memcpy(b + 9, d, n);
+  esp_now_send(ENOW_BCAST, b, 9 + std::max(n, 0));
+}
+
+// manda e espera a resposta do mesmo op (reenvia a cada 'every' ms)
+static bool fwXfer(uint8_t op, uint32_t off, const uint8_t *d, int n, uint32_t every, uint32_t total) {
+  uint32_t seen = g_fwAckN, t0 = millis(), tx = 0;
+  bool first = true;
+  while (millis() - t0 < total) {
+    if (g_fwAckN != seen) {
+      seen = g_fwAckN;
+      if (g_fwAckOp == op) return true;
+    }
+    if (first || millis() - tx >= every) { fwSend(op, off, d, n); tx = millis(); first = false; }
+    delay(1);
+  }
+  return false;
+}
+
+static bool flashRouterEnow(File &f) {
+  uint32_t size = f.size();
+  g_progTitle = "ZigRouter sem fio (ESP-NOW)";
+  uint32_t t1 = millis();
+  while ((g_cmdBusy || !g_cmdQ.empty()) && millis() - t1 < 4000) { enowCmdTick(); delay(5); }
+  String err;
+  uint32_t t0 = millis();
+  drawProgress("a sonda apaga o slot do router", 0, 1);
+  bool ok = fwXfer('B', size, nullptr, 0, 150, 45000);
+  if (!ok) err = "C6 nao respondeu (sonda precisa ser 0.9.1+)";
+  else if (g_fwAckSt) { ok = false; err = "C6 sem slot do router (grave o C6 completo)"; }
+  static uint8_t buf[240];
+  uint32_t off = 0, k = 0;
+  int stall = 0;
+  while (ok && off < size) {
+    f.seek(off);
+    int n = f.read(buf, std::min<uint32_t>(sizeof(buf), size - off));
+    if (n <= 0) { ok = false; err = "erro lendo o SD"; break; }
+    if (!fwXfer('D', off, buf, n, 40, 4000)) { ok = false; err = "C6 parou de responder em " + String(off); break; }
+    if (g_fwAckSt) { ok = false; err = "C6: erro gravando (" + String(g_fwAckSt) + ")"; break; }
+    uint32_t nx = g_fwAckOff;
+    if (nx == off || nx > size) {
+      if (++stall > 60) { ok = false; err = "C6 nao avanca em " + String(off); }
+      continue;
+    }
+    stall = 0;
+    off = nx;
+    if (++k % 16 == 0 || off == size) {
+      drawProgress("enviando", off, size);
+      M5Cardputer.update();
+      if (M5Cardputer.Keyboard.isPressed() && M5Cardputer.Keyboard.keysState().del) { ok = false; err = "cancelado"; }
+    }
+  }
+  if (ok) {
+    drawProgress("a sonda confere a imagem", size, size);
+    ok = fwXfer('E', size, nullptr, 0, 300, 15000);
+    if (!ok) err = "C6 nao confirmou o fim";
+    else if (g_fwAckSt) { ok = false; err = g_fwAckSt == 4 ? "imagem recusada pelo C6 (SHA/checksum)" : "C6 status " + String(g_fwAckSt); }
+  }
+  if (!ok) fwSend('X', 0, nullptr, 0);
+  if (ok) {
+    siMsg(String("router gravado e conferido em ") + (millis() - t0) / 1000 + " s. a = liga o router", TFT_GREEN);
+    beep(2400, 80); delay(90); beep(3000, 120);
+  } else {
+    siMsg("falhou: " + err, TFT_RED);
+    beep(700, 300);
+  }
+  return ok;
+}
+
 static void flashC6(char kind) {
   const char *path = kind == 't' ? C6_ROUTER_FILE : C6_PROBE_FILE;
   uint32_t off = kind == 't' ? C6_ROUTER_OFFSET : 0;
   File f = SD.open(path);
   if (!f) { siMsg(String("falta ") + path + " (d baixa)", TFT_RED); g_si = SI_MENU; return; }
+  if (kind == 't' && g_transport == T_ENOW) {   // sem cabo: a sonda grava o slot
+    flashRouterEnow(f);
+    f.close();
+    g_si = SI_MENU;
+    return;
+  }
   g_progTitle = kind == 't' ? "Gravando o ZigRouter no C6" : "Gravando a sonda no C6";
   // C6 rodando sonda/router v0.5+ pelo cabo: reinicia sozinho no bootloader
   if (g_transport != T_NONE && millis() - g_lastHb < 5000) {
@@ -2248,6 +2343,14 @@ static void drawSist() {
     canvas.print(g_c6Kind == 't' ? "Gravar ZIGROUTER no C6" : "Gravar SONDA no C6");
     canvas.setTextColor(TFT_WHITE);
     canvas.setCursor(3, 30);
+    if (g_c6Kind == 't' && g_transport == T_ENOW) {
+      canvas.print("Sem cabo, pelo ESP-NOW: a sonda grava\no slot do router e confere (~1 min).\n");
+      canvas.print("A sonda continua no C6; depois\n'a' liga o router.\n");
+      canvas.setTextColor(TFT_DARKGREY);
+      canvas.print("\nPrecisa da sonda 0.9.1+ no C6.");
+      drawFooter("ENTER grava  DEL volta");
+      return;
+    }
     canvas.print("Precisa do cabo (D6/D7/GND).\n\n");
     if (g_transport != T_NONE && millis() - g_lastHb < 5000) {
       canvas.print("O C6 esta respondendo: ele entra\nsozinho no modo de gravacao.\n");

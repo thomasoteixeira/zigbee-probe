@@ -1,4 +1,4 @@
-# TH Zigbee Field Analyzer — v0.8
+# TH Zigbee Field Analyzer — v0.9
 
 Diagnóstico da rede Zigbee de Araruama com **Cardputer ADV + Seeed XIAO ESP32-C6**.
 
@@ -71,9 +71,9 @@ Se o C6 ainda não tem firmware (ou está desligado), aperte qualquer tecla na t
 - `n` escolhe a rede Wi-Fi e pede a senha (fica em `/zigbee/wifi.txt`, só no SD).
 - `u` consulta a última release no GitHub; `d` baixa tudo e confere o SHA-256 de cada arquivo com o `SHA256SUMS.txt` da release (o TLS não valida certificado; quem garante o arquivo é o hash):
   - Cardputer → `/firmwares/zigbee-field-v<versão>.bin`. ENTER reinicia; instale esse arquivo pelo Launcher.
-  - C6 → `/zigbee/c6/zigprobe-completo-0x0.bin` e `/zigbee/c6/zigrouter-teste-0x1A0000.bin`.
+  - C6 → `/zigbee/c6/zigprobe-completo-0x0.bin` e `/zigbee/c6/zigrouter-0x1A0000.bin`.
 - `c` grava a sonda no C6 **pelo cabo** (D6/D7/GND; leva ~40 s). Se o C6 já roda v0.5 e responde, ele entra sozinho no modo de gravação (comando `DL`). Na 1ª vez, ou se não responder: segure BOOT no C6, aperte e solte RESET, solte BOOT, e então ENTER. DEL cancela a procura.
-- `t` grava o **ZigRouter** no slot do router.
+- `t` grava o **ZigRouter** no slot do router. **Sem cabo (v0.9.1):** com o C6 rodando a sonda ligado pelo ESP-NOW, a própria sonda recebe o arquivo e grava o slot do router, conferindo o SHA-256 (~1 min); depois `a` liga o router. Precisa da sonda 0.9.1+ no C6 (a 1ª vez, grave a sonda pelo cabo ou pelo Chrome). Com cabo, continua pela ROM.
 - `a` troca o app do C6: sonda ↔ router (comando `APP ROUTER` / `APP PROBE`; o C6 reinicia no outro app).
 
 O C6 agora tem dois apps: sonda em `ota_0` (0x20000) e router em `ota_1` (0x1A0000). Gravar a imagem completa em 0x0 volta sempre para a sonda.
@@ -85,6 +85,7 @@ Router Zigbee de verdade para o XIAO C6 (esp-zigbee-sdk 1.6, pilha ZBOSS), feito
 - **C6 que vai ser router:** grave `C6-zigrouter-completo-0x0.bin` em 0x0 pelo Chrome do Mac (já liga no router; a sonda fica no outro slot). Ou, num C6 com a sonda, `a` em Sistema → Atualizar troca para o router.
 - **Parear:** no Z2M, *Permit join* (de preferência só pelo coordenador ou pelo router mais próximo). O LED pisca 2×/s enquanto procura e dá 1 piscada curta a cada 3 s quando está na rede. Ele aparece como `TH ZigRouter-C6` (o Z2M vai chamar de "não suportado" até a v0.7 trazer o converter; mesmo assim ele roteia e mostra a temperatura do chip).
 - **Sair da rede:** segure o BOOT do C6 por 5 s (ou `RESET ZB` pelo cabo). Ele volta a procurar.
+- **Voltar para a sonda sem cabo (v0.9.1):** 3 toques curtos no BOOT do C6 (em até 3 s). A rede fica guardada: ao voltar para o router ele entra sozinho.
 - **Tela ROUTER** (Cardputer pelo cabo D6/D7/GND): estado, canal, endereço, TX, antena, temperatura, e a tabela de **vizinhos com LQI/RSSI/custo**, routers primeiro (nome vindo do `devices.csv`). Verde ≥ 150, amarelo ≥ 90, vermelho abaixo. `e` troca a antena (fica gravado no C6), `n` pede os vizinhos agora, **ENTER grava um retrato** em `router_nbr.csv` com o ponto escolhido em Medir ponto.
 - Para escolher onde instalar: ligue o router no ponto candidato, espere 1–2 min e grave o retrato. Bom ponto = vários routers com LQI alto, de preferência o coordenador ou outro C6 entre eles.
 - **v0.8 — instrumentado:** a cada 30 s o router faz um *ping* ao coordenador (pedido ZDO) e guarda os 10 últimos; descobre o próximo salto até o coordenador e o custo desse link; calcula a **nota do ponto** e manda tudo ao Z2M a cada 60 s (1 mensagem/min).

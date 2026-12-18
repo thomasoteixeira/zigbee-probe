@@ -46,6 +46,8 @@
  *           NBR, LED 0|1, RESET ZB (sai da rede e procura de novo), KA.
  *
  * Botao BOOT (GPIO9) segurado 5 s: sai da rede e procura de novo.
+ * Botao BOOT 3 toques curtos em ate 3 s: volta para a sonda (APP PROBE), sem
+ * cabo; o router continua no slot e a rede fica guardada (v0.9.1).
  *
  * LED (amarelo, GPIO15, aceso em LOW):
  *   3 piscadas rapidas            ligou
@@ -76,7 +78,7 @@
 #include "esp_zigbee_core.h"
 #include "ha/esp_zigbee_ha_standard.h"
 
-#define FW_VER      "0.9.0"
+#define FW_VER      "0.9.1"
 #define LINK_UART   UART_NUM_1
 #define LINK_TX     16      /* XIAO D6 */
 #define LINK_RX     17      /* XIAO D7 */
@@ -661,15 +663,23 @@ static void cmd_task(void *arg)
     }
 }
 
-/* botao BOOT segurado 5 s: sai da rede */
+/* botao BOOT segurado 5 s: sai da rede; 3 toques curtos: volta para a sonda */
 static void btn_task(void *arg)
 {
-    int64_t t0 = 0;
+    int64_t t0 = 0, first = 0;
+    int taps = 0;
     for (;;) {
         vTaskDelay(pdMS_TO_TICKS(50));
         bool down = gpio_get_level(BOOT_BTN) == 0;
         int64_t now = esp_timer_get_time();
-        if (!down) { t0 = 0; s_btn_held = false; continue; }
+        if (taps && now - first > 3000000) taps = 0;
+        if (!down) {
+            if (t0 && now - t0 < 600000) {          /* soltou um toque curto */
+                if (!taps) first = now;
+                if (++taps >= 3) { taps = 0; to_probe(); }
+            }
+            t0 = 0; s_btn_held = false; continue;
+        }
         if (!t0) t0 = now;
         s_btn_held = now - t0 > 1000000;
         if (now - t0 > 5000000) { zb_leave(); t0 = now; }

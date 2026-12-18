@@ -61,6 +61,7 @@
  *   'L' seq16(LE) texto      linhas do C6 (seq detecta perda no Cardputer)
  *   'C' seq8 texto           comando do Cardputer
  *   'A' seq8                 confirmacao do comando (o Cardputer reenvia ate chegar)
+ *   'F' op off32 dados       gravacao do slot do router sem cabo (v0.9.1, ver fw_task)
  *
  * LED (amarelo, GPIO15), em ordem de prioridade:
  *   3 piscadas rapidas            ligou
@@ -98,7 +99,7 @@
 #include "soc/soc.h"
 #include "soc/lp_aon_reg.h"
 
-#define FW_VER      "0.7.1"
+#define FW_VER      "0.9.1"
 #define LINK_UART   UART_NUM_1
 #define LINK_TX     16      /* XIAO D6 */
 #define LINK_RX     17      /* XIAO D7 */
@@ -140,6 +141,7 @@ static const uint8_t ENOW_MAGIC[3] = {'Z', 'F', '2'};
 static const uint8_t ENOW_BCAST[6] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
 #define ENOW_HDR 6               /* magic(3) + 'L' + seq16 */
 static volatile bool s_enow_on;
+static volatile bool s_fw_busy;     /* gravando o slot do router: sem linhas no ar */
 static bool s_wifi_ready;
 static volatile bool s_enow_err;
 static SemaphoreHandle_t s_enow_mx;
@@ -171,7 +173,7 @@ static void enow_flush_locked(void)
 
 static void enow_push(const char *s, int n)
 {
-    if (!s_enow_on || n > (int)sizeof(s_enow_buf) - ENOW_HDR) return;
+    if (!s_enow_on || s_fw_busy || n > (int)sizeof(s_enow_buf) - ENOW_HDR) return;
     xSemaphoreTake(s_enow_mx, portMAX_DELAY);
     if (s_enow_on) {
         if (ENOW_HDR + s_enow_len + n > (int)sizeof(s_enow_buf)) enow_flush_locked();
@@ -565,9 +567,114 @@ static void set_antenna(bool external)
 }
 
 /* ------------------------------------------------------------ ESP-NOW */
+/* ---- gravacao do slot do router pelo ESP-NOW (v0.9.1)
+   Pacote do Cardputer: "ZF2" 'F' op off32 dados   (op B/D/E/X)
+     B: off = tamanho da imagem -> esp_ota_begin no ota_1 (apaga)
+     D: off = posicao, dados ate 240 B -> esp_ota_write se off == proximo
+     E: esp_ota_end (confere a imagem: checksum + SHA-256)
+     X: cancela
+   Resposta: "ZF2" 'F' 'a' op status off32 (off = proximo byte esperado)
+   status 0 ok, 1 sem gravacao aberta, 2 sem particao/grande demais,
+   3 erro de escrita, 4 imagem invalida. A sonda nunca regrava o proprio
+   slot (ota_0): o router (ota_1) e o unico alvo. */
+#define FW_CHUNK 240
+typedef struct { uint8_t op; uint32_t off; uint16_t n; uint8_t d[FW_CHUNK]; } fw_pkt_t;
+static QueueHandle_t s_fwq;
+
+static void enow_win_awake(void)
+{
+    esp_now_set_wake_window(65535);
+    esp_wifi_connectionless_module_set_wake_interval(ESP_WIFI_CONNECTIONLESS_INTERVAL_DEFAULT_MODE);
+}
+
+static void fw_ack(uint8_t op, uint8_t st, uint32_t off)
+{
+    uint8_t b[11] = {'Z', 'F', '2', 'F', 'a', op, st,
+                     (uint8_t)off, (uint8_t)(off >> 8), (uint8_t)(off >> 16), (uint8_t)(off >> 24)};
+    xSemaphoreTake(s_enow_mx, portMAX_DELAY);
+    if (s_enow_on) esp_now_send(ENOW_BCAST, b, sizeof(b));
+    xSemaphoreGive(s_enow_mx);
+}
+
+static void enow_apply_win(void);
+
+static void fw_task(void *arg)
+{
+    static fw_pkt_t p;
+    esp_ota_handle_t h = 0;
+    const esp_partition_t *part = NULL;
+    bool open = false;
+    uint32_t size = 0, next = 0;
+    int last_end = -1;                       /* resultado do ultimo E (reenvio) */
+    for (;;) {
+        if (xQueueReceive(s_fwq, &p, pdMS_TO_TICKS(1000)) != pdTRUE) {
+            /* 20 s sem pacote no meio da gravacao: cancela */
+            if (open && esp_timer_get_time() - s_last_enow_cmd > 20000000) {
+                esp_ota_abort(h); open = false; s_fw_busy = false; enow_apply_win();
+                outf("ERR,FW tempo esgotado, cancelado");
+            }
+            continue;
+        }
+        if (p.op == 'B') {
+            if (open && p.off == size && next == 0) { fw_ack('B', 0, 0); continue; }   /* reenvio */
+            if (open) { esp_ota_abort(h); open = false; }
+            last_end = -1;
+            part = esp_partition_find_first(ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_OTA_1, NULL);
+            if (!part || p.off == 0 || p.off > part->size) { fw_ack('B', 2, 0); continue; }
+            s_fw_busy = true;
+            enow_win_awake();
+            outf("OK,FW apagando slot do router (%" PRIu32 " bytes)", p.off);
+            esp_err_t e = esp_ota_begin(part, p.off, &h);
+            if (e != ESP_OK) {
+                s_fw_busy = false; enow_apply_win();
+                outf("ERR,FW begin %s", esp_err_to_name(e));
+                fw_ack('B', 2, 0);
+                continue;
+            }
+            open = true; size = p.off; next = 0;
+            fw_ack('B', 0, 0);
+        } else if (p.op == 'D') {
+            if (!open) { fw_ack('D', 1, 0); continue; }
+            if (p.off == next && p.n && next + p.n <= size) {
+                esp_err_t e = esp_ota_write(h, p.d, p.n);
+                if (e != ESP_OK) {
+                    esp_ota_abort(h); open = false; s_fw_busy = false; enow_apply_win();
+                    outf("ERR,FW write %s", esp_err_to_name(e));
+                    fw_ack('D', 3, next);
+                    continue;
+                }
+                next += p.n;
+            }
+            fw_ack('D', 0, next);            /* repetido ou fora de ordem: diz onde esta */
+        } else if (p.op == 'E') {
+            if (!open) { fw_ack('E', last_end < 0 ? 1 : last_end, next); continue; }
+            esp_err_t e = next == size ? esp_ota_end(h) : ESP_ERR_INVALID_SIZE;
+            if (next != size) esp_ota_abort(h);
+            open = false; s_fw_busy = false; enow_apply_win();
+            last_end = e == ESP_OK ? 0 : 4;
+            if (e == ESP_OK) outf("OK,FW router gravado e conferido (%" PRIu32 " bytes)", size);
+            else outf("ERR,FW imagem %s", esp_err_to_name(e));
+            fw_ack('E', last_end, next);
+        } else if (p.op == 'X') {
+            if (open) { esp_ota_abort(h); open = false; s_fw_busy = false; enow_apply_win(); }
+            fw_ack('X', 0, 0);
+        }
+    }
+}
+
 static void enow_recv(const esp_now_recv_info_t *info, const uint8_t *data, int len)
 {
     s_enow_rx++;
+    if (len >= 9 && !memcmp(data, ENOW_MAGIC, 3) && data[3] == 'F' && s_fwq) {
+        static fw_pkt_t p;                   /* callback do Wi-Fi: uma tarefa so */
+        p.op = data[4];
+        p.off = data[5] | (data[6] << 8) | (data[7] << 16) | ((uint32_t)data[8] << 24);
+        p.n = len - 9 > FW_CHUNK ? FW_CHUNK : len - 9;
+        memcpy(p.d, data + 9, p.n);
+        s_last_enow_cmd = esp_timer_get_time();
+        xQueueSend(s_fwq, &p, 0);
+        return;
+    }
     if (len < 6 || memcmp(data, ENOW_MAGIC, 3) != 0 || data[3] != 'C') return;
     enow_cmd_t c;
     c.seq = data[4];
@@ -583,7 +690,7 @@ static void enow_recv(const esp_now_recv_info_t *info, const uint8_t *data, int 
 
 static void enow_apply_win(void)
 {
-    if (!s_enow_on) return;
+    if (!s_enow_on || s_fw_busy) return;
     if (s_win_int == 0) {
         esp_now_set_wake_window(65535);
         esp_wifi_connectionless_module_set_wake_interval(ESP_WIFI_CONNECTIONLESS_INTERVAL_DEFAULT_MODE);
@@ -937,6 +1044,7 @@ void app_main(void)
 
     s_rxq = xQueueCreate(64, sizeof(rx_item_t));
     s_cmdq = xQueueCreate(8, sizeof(enow_cmd_t));
+    s_fwq = xQueueCreate(6, sizeof(fw_pkt_t));
     s_enow_mx = xSemaphoreCreateMutex();
     xTaskCreate(led_task, "led", 2048, NULL, 5, NULL);
     wifi_once();
@@ -954,4 +1062,5 @@ void app_main(void)
     xTaskCreate(rx_task, "rx", 4096, NULL, 10, NULL);
     xTaskCreate(cmd_task, "cmd", 4096, NULL, 9, NULL);
     xTaskCreate(enow_task, "enow", 3072, NULL, 8, NULL);
+    xTaskCreate(fw_task, "fw", 4096, NULL, 7, NULL);
 }
