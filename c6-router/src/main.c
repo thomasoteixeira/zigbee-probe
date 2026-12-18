@@ -48,6 +48,8 @@
  * Botao BOOT (GPIO9) segurado 5 s: sai da rede e procura de novo.
  * Botao BOOT 3 toques curtos em ate 3 s: volta para a sonda (APP PROBE), sem
  * cabo; o router continua no slot e a rede fica guardada (v0.9.1).
+ * Botao BOOT 1 toque: troca a antena INT <-> EXT e grava (v0.9.4); o LED pisca
+ * 1x = INT (ceramica, padrao), 2x = EXT (U.FL).
  *
  * LED (amarelo, GPIO15, aceso em LOW):
  *   3 piscadas rapidas            ligou
@@ -78,7 +80,7 @@
 #include "esp_zigbee_core.h"
 #include "ha/esp_zigbee_ha_standard.h"
 
-#define FW_VER      "0.9.3"
+#define FW_VER      "0.9.4"
 #define LINK_UART   UART_NUM_1
 #define LINK_TX     16      /* XIAO D6 */
 #define LINK_RX     17      /* XIAO D7 */
@@ -109,7 +111,9 @@ static volatile bool s_led_en = true;
 static volatile uint32_t s_nlme, s_leaves;
 static bool s_ver_reported;            /* swBuildId reportado nesta entrada na rede */
 static volatile int16_t s_temp_dc = 0x7fff;   /* decimos de grau */
-static uint8_t s_ant_ext = 1;                 /* antena externa por padrao (U.FL) */
+static uint8_t s_ant_ext = 0;                 /* v0.9.4: antena interna (ceramica) por padrao */
+static volatile int s_blink_n;               /* piscadas de aviso (antena) */
+static volatile int64_t s_blink_t0;
 static temperature_sensor_handle_t s_tsens;
 
 /* ping ao coordenador */
@@ -193,7 +197,7 @@ static void ant_load(void)
     nvs_handle_t h;
     if (nvs_open("zr", NVS_READONLY, &h) == ESP_OK) {
         uint8_t v;
-        if (nvs_get_u8(h, "ant", &v) == ESP_OK) s_ant_ext = v ? 1 : 0;
+        if (nvs_get_u8(h, "ant2", &v) == ESP_OK) s_ant_ext = v ? 1 : 0;
         nvs_close(h);
     }
 }
@@ -202,7 +206,7 @@ static void ant_save(void)
 {
     nvs_handle_t h;
     if (nvs_open("zr", NVS_READWRITE, &h) == ESP_OK) {
-        nvs_set_u8(h, "ant", s_ant_ext);
+        nvs_set_u8(h, "ant2", s_ant_ext);   /* chave nova na v0.9.4: padrao volta a INT */
         nvs_commit(h);
         nvs_close(h);
     }
@@ -563,6 +567,8 @@ static void led_task(void *arg)
         bool on;
         if (!s_led_en) on = false;
         else if (s_identify || s_btn_held) on = (ms % 100) < 50;
+        else if (s_blink_n && ms - s_blink_t0 / 1000 < 400 * s_blink_n)
+            on = ((ms - s_blink_t0 / 1000) % 400) < 200;
         else if (s_state == 2) on = (ms % 3000) < 60;
         else on = (ms % 500) < 250;
         led_set(on);
@@ -666,18 +672,27 @@ static void cmd_task(void *arg)
 /* botao BOOT segurado 5 s: sai da rede; 3 toques curtos: volta para a sonda */
 static void btn_task(void *arg)
 {
-    int64_t t0 = 0, first = 0;
+    int64_t t0 = 0, last = 0;
     int taps = 0;
     for (;;) {
         vTaskDelay(pdMS_TO_TICKS(50));
         bool down = gpio_get_level(BOOT_BTN) == 0;
         int64_t now = esp_timer_get_time();
-        if (taps && now - first > 3000000) taps = 0;
-        if (!down) {
-            if (t0 && now - t0 < 600000) {          /* soltou um toque curto */
-                if (!taps) first = now;
-                if (++taps >= 3) { taps = 0; to_probe(); }
+        /* 1,2 s sem novo toque: decide. 1 = antena, 3+ = sonda, 2 = nada */
+        if (taps && !down && now - last > 1200000) {
+            if (taps == 1) {
+                set_antenna(!s_ant_ext);
+                ant_save();
+                outf("OK,ANT %s (botao)", s_ant_ext ? "EXT" : "INT");
+                s_blink_n = s_ant_ext ? 2 : 1;
+                s_blink_t0 = now;
+            } else if (taps >= 3) {
+                to_probe();
             }
+            taps = 0;
+        }
+        if (!down) {
+            if (t0 && now - t0 < 600000) { taps++; last = now; }   /* toque curto */
             t0 = 0; s_btn_held = false; continue;
         }
         if (!t0) t0 = now;
@@ -739,5 +754,5 @@ void app_main(void)
     xTaskCreate(zb_task, "zb", 6144, NULL, 5, NULL);
     xTaskCreate(telem_task, "telem", 4096, NULL, 3, NULL);
     xTaskCreate(cmd_task, "cmd", 3072, NULL, 4, NULL);
-    xTaskCreate(btn_task, "btn", 2048, NULL, 3, NULL);
+    xTaskCreate(btn_task, "btn", 3072, NULL, 3, NULL);
 }

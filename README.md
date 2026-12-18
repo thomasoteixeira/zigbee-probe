@@ -80,7 +80,7 @@ O C6 agora tem dois apps: sonda em `ota_0` (0x20000) e router em `ota_1` (0x1A00
 
 ### ZigRouter (v0.6)
 
-Router Zigbee de verdade para o XIAO C6 (esp-zigbee-sdk 1.6, pilha ZBOSS), feito para virar backbone da malha. TX +20 dBm, antena externa (U.FL) por padrão.
+Router Zigbee de verdade para o XIAO C6 (esp-zigbee-sdk 1.6, pilha ZBOSS), feito para virar backbone da malha. TX +20 dBm, antena **interna** (cerâmica) por padrão desde a v0.9.4. **1 toque no BOOT** troca INT ↔ EXT e grava (LED pisca 1× = INT, 2× = EXT); também pela tecla `e` na tela Router.
 
 - **C6 que vai ser router:** grave `C6-zigrouter-completo-0x0.bin` em 0x0 pelo Chrome do Mac (já liga no router; a sonda fica no outro slot). Ou, num C6 com a sonda, `a` em Sistema → Atualizar troca para o router.
 - **Parear:** no Z2M, *Permit join* (de preferência só pelo coordenador ou pelo router mais próximo). O LED pisca 2×/s enquanto procura e dá 1 piscada curta a cada 3 s quando está na rede. Ele aparece como `TH ZigRouter-C6` (o Z2M vai chamar de "não suportado" até a v0.7 trazer o converter; mesmo assim ele roteia e mostra a temperatura do chip).
@@ -93,7 +93,7 @@ Router Zigbee de verdade para o XIAO C6 (esp-zigbee-sdk 1.6, pilha ZBOSS), feito
 - **Z2M e HA:** copie `4-Z2M-e-HA/zigrouter.mjs` (também está na release) para `/config/zigbee2mqtt/external_converters/`, reinicie o Z2M e dê *Reconfigure* no router. Ele vira um dispositivo suportado com sensores: nota, melhor LQI, routers fortes, LQI do coordenador, próximo salto e custo, ping (% e ms), filhos, erros de rede, uptime, TX, antena e temperatura. `zigrouter-card.yaml` é um cartão pronto para o painel (troque `zigrouter_sala` pelo nome do router). O router responde ao networkmap com rotas (Mgmt_Lqi e Mgmt_Rtg), ao contrário da maioria dos Tuya.
 
 #### Instalar um ZigRouter definitivo
-1. Grave `C6-zigrouter-completo-0x0.bin` no C6, ligue com antena externa numa fonte USB boa (5 V/1 A) e pareie (*Permit join*). Dê a ele um nome no Z2M (ex.: `zigrouter_sala`).
+1. Grave `C6-zigrouter-completo-0x0.bin` no C6, ligue numa fonte USB boa (5 V/1 A) e pareie (*Permit join*). Dê a ele um nome no Z2M (ex.: `zigrouter_sala`).
 2. Escolha o lugar: com o Cardputer pelo cabo, deixe 2–3 min em cada candidato e grave o retrato (ENTER). Prefira nota ≥ 75, ≥ 2 routers fortes e, de preferência, o coordenador ou outro C6 como próximo salto. Entre o buraco e a malha boa, mais perto da malha boa.
 3. Depois de instalado, acompanhe a nota e o ping no HA. Rode o networkmap (com rotas) à noite e compare a dependência de Tuya com a baseline.
 
