@@ -71,10 +71,14 @@ export default {
     vendor: 'TH',
     description: 'Router Zigbee ESP32-C6 (zigbee-probe) com telemetria da malha',
     extend: [
+        // 'name' no cluster e no atributo e obrigatorio no herdsman 11.x do
+        // Z2M 2.14: sem ele o report chega como {"undefined": Buffer} e o
+        // fromZigbee nunca casa (so temperatura e LQI apareciam; v0.9.5)
         m.deviceAddCustomCluster('thZigRouter', {
+            name: 'thZigRouter',
             ID: 0xfc10,
             attributes: {
-                status: {ID: 0x0000, type: Zcl.DataType.OCTET_STR},
+                status: {name: 'status', ID: 0x0000, type: Zcl.DataType.OCTET_STR},
             },
             commands: {},
             commandsResponse: {},

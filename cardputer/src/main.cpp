@@ -40,7 +40,7 @@
 #include "espflash.h"
 #include "ghupdate.h"
 
-#define APP_VER "0.9.4"
+#define APP_VER "0.9.5"
 
 // ---------------------------------------------------------------- config
 static uint8_t  g_channel = 25;

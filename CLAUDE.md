@@ -67,6 +67,7 @@ Zigbee2MQTT (adaptador ember, Sonoff Dongle Plus V2), **canal 25**, PAN **0x238b
 - **v0.9.3**: `t` grava só o slot do router; a tela mostrava a versão da **sonda** (0.7.1) e parecia que nada mudou. Agora `PROJECT_VER` dos dois apps = arquivo `VERSION` (CMakeLists), a sonda responde `OK,APP sonda <ver> / router <ver do slot>` (sem vírgula) e a SIST mostra isso; `t` pelo ESP-NOW com sonda < 0.9.1 avisa que precisa gravar a sonda 1× (Chrome ou cabo).
 
 ## Lições aprendidas (não repetir)
+- **Converter do Z2M (v0.9.5)**: no `deviceAddCustomCluster` o cluster e cada atributo precisam de `name` (herdsman 11.3 do Z2M 2.14.4). Sem isso o report chega como `{"undefined": Buffer}` sem cluster e o `fromZigbee` nunca casa (só temperatura/LQI apareciam). Testar o converter decodificando um quadro real com `Zcl.Frame.fromBuffer(..., customClusters)` e não só chamando o `convert` direto.
 - **M5Launcher 3.x**: instalação pelo WebUI/OTA grava o arquivo cru na partição de app → o arquivo principal tem que ser **app-only** (`firmware.bin`). Imagem mesclada/factory ali = boot loop. A imagem completa (`…-completo-esptool-0x0.bin`) é só para esptool em 0x0.
 - **"APP: Flash Read Failed"** no Launcher foi **microSD falso de 128 GB** (gravações não persistiam). Não é o firmware. Usar cartão 16/32 GB de marca.
 - `M5Cardputer.Display` é referência a `M5.Display`: criar o canvas com `M5Canvas canvas(&M5.Display)` (estático global) — senão crash na inicialização estática.
