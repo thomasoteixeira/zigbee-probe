@@ -64,6 +64,8 @@ Zigbee2MQTT (adaptador ember, Sonoff Dongle Plus V2), **canal 25**, PAN **0x238b
 
 - **v0.9.2**: `u` dava "release sem tag": o `http.getString()` do JSON de `/releases/latest` (~20 KB) voltava vazio no S3 sem PSRAM (TLS + String). Agora `include/relscan.h` lê em fluxo (`writeToStream`, guarda só tag e name/size/url dos assets; testado no PC com o JSON real). Não voltar a montar respostas grandes em `String`.
 
+- **v0.9.3**: `t` grava só o slot do router; a tela mostrava a versão da **sonda** (0.7.1) e parecia que nada mudou. Agora `PROJECT_VER` dos dois apps = arquivo `VERSION` (CMakeLists), a sonda responde `OK,APP sonda <ver> / router <ver do slot>` (sem vírgula) e a SIST mostra isso; `t` pelo ESP-NOW com sonda < 0.9.1 avisa que precisa gravar a sonda 1× (Chrome ou cabo).
+
 ## Lições aprendidas (não repetir)
 - **M5Launcher 3.x**: instalação pelo WebUI/OTA grava o arquivo cru na partição de app → o arquivo principal tem que ser **app-only** (`firmware.bin`). Imagem mesclada/factory ali = boot loop. A imagem completa (`…-completo-esptool-0x0.bin`) é só para esptool em 0x0.
 - **"APP: Flash Read Failed"** no Launcher foi **microSD falso de 128 GB** (gravações não persistiam). Não é o firmware. Usar cartão 16/32 GB de marca.

@@ -40,7 +40,7 @@
 #include "espflash.h"
 #include "ghupdate.h"
 
-#define APP_VER "0.9.2"
+#define APP_VER "0.9.3"
 
 // ---------------------------------------------------------------- config
 static uint8_t  g_channel = 25;
@@ -2236,6 +2236,7 @@ static bool flashRouterEnow(File &f) {
   if (!ok) fwSend('X', 0, nullptr, 0);
   if (ok) {
     siMsg(String("router gravado e conferido em ") + (millis() - t0) / 1000 + " s. a = liga o router", TFT_GREEN);
+    linkSend("APP");   // atualiza "app do C6" com a versao do slot do router
     beep(2400, 80); delay(90); beep(3000, 120);
   } else {
     siMsg("falhou: " + err, TFT_RED);
@@ -2344,6 +2345,16 @@ static void drawSist() {
     canvas.setTextColor(TFT_WHITE);
     canvas.setCursor(3, 30);
     if (g_c6Kind == 't' && g_transport == T_ENOW) {
+      int vM = 0, vm = 0, vp = 0;
+      sscanf(g_probeVer.c_str(), "%d.%d.%d", &vM, &vm, &vp);
+      if (vM * 10000 + vm * 100 + vp < 901) {   // sonda sem gravacao pelo ar
+        canvas.setTextColor(TFT_RED);
+        canvas.printf("A sonda no C6 e v%s: ela nao\nrecebe o router pelo ar (so 0.9.1+).\n\n", g_probeVer.c_str());
+        canvas.setTextColor(TFT_WHITE);
+        canvas.print("Grave a SONDA nova 1 vez: Chrome\n(C6-zigrouter-completo-0x0.bin)\nou cabo D6/D7 + tecla c.");
+        drawFooter("DEL volta");
+        return;
+      }
       canvas.print("Sem cabo, pelo ESP-NOW: a sonda grava\no slot do router e confere (~1 min).\n");
       canvas.print("A sonda continua no C6; depois\n'a' liga o router.\n");
       canvas.setTextColor(TFT_DARKGREY);
@@ -2364,7 +2375,7 @@ static void drawSist() {
   }
   // menu
   canvas.setCursor(3, 15);
-  canvas.printf("Cardputer v%s   C6 %s", APP_VER, g_probeVer.c_str());
+  canvas.printf("Cardputer v%s   C6 %s%s", APP_VER, g_isRouter ? "" : "sonda ", g_probeVer.c_str());
   canvas.setCursor(3, 25);
   canvas.printf("app do C6: %s", g_c6App.c_str());
   canvas.setCursor(3, 35);
@@ -2405,7 +2416,12 @@ static void sistKeys(Keyboard_Class::KeysState &ks) {
   }
   if (g_si == SI_C6_BOOT) {
     if (ks.del) { g_si = SI_MENU; return; }
-    if (ks.enter) flashC6(g_c6Kind);
+    if (ks.enter) {
+      int vM = 0, vm = 0, vp = 0;
+      sscanf(g_probeVer.c_str(), "%d.%d.%d", &vM, &vm, &vp);
+      if (g_c6Kind == 't' && g_transport == T_ENOW && vM * 10000 + vm * 100 + vp < 901) return;
+      flashC6(g_c6Kind);
+    }
     return;
   }
   if (ks.enter) {

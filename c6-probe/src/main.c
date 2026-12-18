@@ -99,7 +99,7 @@
 #include "soc/soc.h"
 #include "soc/lp_aon_reg.h"
 
-#define FW_VER      "0.9.2"
+#define FW_VER      "0.9.3"
 #define LINK_UART   UART_NUM_1
 #define LINK_TX     16      /* XIAO D6 */
 #define LINK_RX     17      /* XIAO D7 */
@@ -851,9 +851,13 @@ static bool slot_has_app(esp_partition_subtype_t sub)
 
 static void app_info(void)
 {
-    const esp_partition_t *r = esp_ota_get_running_partition();
-    outf("OK,APP sonda %s, slot router: %s", r ? r->label : "?",
-         slot_has_app(ESP_PARTITION_SUBTYPE_APP_OTA_1) ? "tem app" : "vazio");
+    /* sem virgula: o Cardputer guarda o campo inteiro */
+    const esp_partition_t *p = esp_partition_find_first(ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_OTA_1, NULL);
+    esp_app_desc_t d;
+    if (p && esp_ota_get_partition_description(p, &d) == ESP_OK)
+        outf("OK,APP sonda %s / router %.31s", FW_VER, d.version);
+    else
+        outf("OK,APP sonda %s / router vazio", FW_VER);
 }
 
 static void app_switch(bool router)
