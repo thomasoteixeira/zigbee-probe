@@ -62,6 +62,8 @@ Zigbee2MQTT (adaptador ember, Sonoff Dongle Plus V2), **canal 25**, PAN **0x238b
 - A v0.9.0 saiu com `APP_VER "0.8.0"` no Cardputer e `FW_VER "0.7.1"` na sonda: **subir as três versões** (VERSION, `APP_VER` em `cardputer/src/main.cpp`, `FW_VER` em `c6-probe` e `c6-router`) em toda entrega.
 - **Router gravado sem cabo** (o Thomas usa ESP-NOW e não tem o cabo D6/D7 sempre): SIST `t` com o link em ESP-NOW → a sonda recebe a imagem (`ZF2` `F` op off32 dados; B = `esp_ota_begin` no ota_1 com o tamanho, D = blocos de 240 B em ordem com ACK cumulativo `F a op st off32`, E = `esp_ota_end`, que confere checksum + SHA-256, X = cancela). Durante a gravação a sonda fica sempre acordada e para de mandar linhas; 20 s sem pacote cancela. A sonda nunca regrava o próprio slot. Depois, `a` liga o router. Precisa da sonda ≥ 0.9.1 (a 1ª vez, sonda pelo cabo ou USB). Pelo cabo continua o caminho da ROM.
 
+- **v0.9.2**: `u` dava "release sem tag": o `http.getString()` do JSON de `/releases/latest` (~20 KB) voltava vazio no S3 sem PSRAM (TLS + String). Agora `include/relscan.h` lê em fluxo (`writeToStream`, guarda só tag e name/size/url dos assets; testado no PC com o JSON real). Não voltar a montar respostas grandes em `String`.
+
 ## Lições aprendidas (não repetir)
 - **M5Launcher 3.x**: instalação pelo WebUI/OTA grava o arquivo cru na partição de app → o arquivo principal tem que ser **app-only** (`firmware.bin`). Imagem mesclada/factory ali = boot loop. A imagem completa (`…-completo-esptool-0x0.bin`) é só para esptool em 0x0.
 - **"APP: Flash Read Failed"** no Launcher foi **microSD falso de 128 GB** (gravações não persistiam). Não é o firmware. Usar cartão 16/32 GB de marca.

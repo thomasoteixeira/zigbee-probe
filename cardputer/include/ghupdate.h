@@ -12,6 +12,7 @@
 #include <SD.h>
 #include <vector>
 #include "mbedtls/sha256.h"
+#include "relscan.h"
 
 namespace ghupdate {
 
@@ -22,23 +23,28 @@ struct Release { String tag, version; std::vector<Asset> assets; };
 
 typedef void (*ProgressFn)(const char *stage, uint32_t done, uint32_t total);
 
-static String jsonStr(const String &js, int from, const char *key, int *end = nullptr) {
-  String k = String("\"") + key + "\":\"";
-  int i = js.indexOf(k, from);
-  if (i < 0) return "";
-  i += k.length();
-  int j = i;
-  while (j < (int)js.length() && js[j] != '"') { if (js[j] == '\\') j++; j++; }
-  if (end) *end = j;
-  return js.substring(i, j);
-}
-
 static const Asset *findAsset(const Release &r, const String &name) {
   for (auto &a : r.assets) if (a.name == name) return &a;
   return nullptr;
 }
 
-// /releases/latest -> tag e assets (name, url, size)
+// /releases/latest -> tag e assets (name, url, size). Le em fluxo (relscan.h):
+// montar o JSON inteiro (~20 KB) numa String falhava sem PSRAM.
+struct ScanStream : public Stream {
+  RelScan scan;
+  size_t write(uint8_t c) override { scan.feed(&c, 1); return 1; }
+  size_t write(const uint8_t *b, size_t n) override { scan.feed(b, n); return n; }
+  int available() override { return 0; }
+  int read() override { return -1; }
+  int peek() override { return -1; }
+  void flush() override {}
+};
+
+static void addAsset(void *ctx, const char *name, uint32_t size, const char *url) {
+  Release *r = (Release *)ctx;
+  if (r->assets.size() < 24) r->assets.push_back({String(name), String(url), size});
+}
+
 static bool fetchLatest(Release &r, String &err) {
   WiFiClientSecure cli;
   cli.setInsecure();
@@ -49,29 +55,21 @@ static bool fetchLatest(Release &r, String &err) {
   http.setTimeout(15000);
   int code = http.GET();
   if (code != 200) { err = "GitHub respondeu " + String(code); http.end(); return false; }
-  String js = http.getString();
+  r.assets.clear();
+  ScanStream ss;
+  ss.scan.onAsset = addAsset;
+  ss.scan.ctx = &r;
+  int got = http.writeToStream(&ss);
   http.end();
-  r.tag = jsonStr(js, 0, "tag_name");
-  if (!r.tag.length()) { err = "release sem tag"; return false; }
+  r.tag = ss.scan.tag;
+  if (!r.tag.length()) {
+    err = "release sem tag (" + String(ss.scan.bytes) + " B, ret " + String(got) +
+          ", heap " + String(ESP.getMaxAllocHeap() / 1024) + " KB)";
+    return false;
+  }
   int v = r.tag.lastIndexOf('v');
   r.version = v >= 0 ? r.tag.substring(v + 1) : r.tag;
-  r.assets.clear();
-  int pos = js.indexOf("\"assets\"");
-  while (pos >= 0) {
-    int end;
-    int u = js.indexOf("\"browser_download_url\":\"", pos);
-    if (u < 0) break;
-    String link = jsonStr(js, u, "browser_download_url", &end);
-    // "name" e "size" do asset vem antes do browser_download_url (o uploader nao tem "name")
-    int ni = js.lastIndexOf("\"name\":\"", u);
-    int si = js.lastIndexOf("\"size\":", u);
-    Asset a;
-    a.name = ni >= pos ? jsonStr(js, ni, "name") : "";
-    a.size = si >= pos ? js.substring(si + 7).toInt() : 0;
-    a.url = link;
-    if (a.name.length()) r.assets.push_back(a);
-    pos = end;
-  }
+  if (r.assets.empty()) { err = "release sem arquivos (" + String(ss.scan.bytes) + " B)"; return false; }
   return true;
 }
 
