@@ -10,6 +10,12 @@
 //   6-7 proximo_salto_ate_o_coord (0xffff = sem rota)  8 custo_do_salto (0 = ?)
 //   9 ping_ok_% (255 = sem dados)  10-11 ping_ms  12-13 erros_nwk  14 nota
 //   15-18 uptime_s  19 tx_dBm (int8)  20 antena (1 = externa)  21 routers_fortes
+//   22-24 versao do firmware (v0.9+; maior, menor, patch)
+//
+// O Z2M so le o swBuildId do Basic na entrevista: com a versao no status o
+// converter atualiza o "Firmware build" sozinho depois de regravar o router.
+// candidate_score_ready: a nota so vale depois de 10 min ligado e com pings
+// (antes disso a tabela de vizinhos e o ping ainda estao se formando).
 import {Zcl} from 'zigbee-herdsman';
 import * as m from 'zigbee-herdsman-converters/lib/modernExtend';
 import * as exposes from 'zigbee-herdsman-converters/lib/exposes';
@@ -26,7 +32,19 @@ const fzStatus = {
         const b = Buffer.from(raw);
         if (b.length < 22 || b[0] !== 1) return;
         const hop = b.readUInt16LE(6);
+        const out = {};
+        if (b.length >= 25) {
+            const ver = `${b[22]}.${b[23]}.${b[24]}`;
+            out.firmware = ver;
+            if (msg.device && msg.device.softwareBuildID !== ver) {
+                msg.device.softwareBuildID = ver;
+                msg.device.save();
+            }
+        }
+        const up = b.readUInt32LE(15);
+        out.candidate_score_ready = up >= 600 && b[9] !== 255;
         return {
+            ...out,
             neighbors: b[1],
             routers: b[2],
             children: b[3],
@@ -63,11 +81,21 @@ export default {
         }),
         m.temperature(),
         m.identify(),
+        // "Reconfigure" no Z2M: le o swBuildId de novo (atualiza o Firmware build)
+        {
+            isModernExtend: true,
+            configure: [async (device) => {
+                await device.getEndpoint(1).read('genBasic', ['swBuildId']);
+            }],
+        },
     ],
     fromZigbee: [fzStatus],
     exposes: [
         e.numeric('candidate_score', ea.STATE).withValueMin(0).withValueMax(100)
             .withDescription('Nota do ponto (40 malha + 30 redundancia + 20 ping + 10 custo)'),
+        e.binary('candidate_score_ready', ea.STATE, true, false)
+            .withDescription('Nota valida: 10 min ligado e com pings ao coordenador'),
+        e.text('firmware', ea.STATE).withDescription('Versao do firmware do ZigRouter (v0.9+)'),
         e.numeric('best_lqi', ea.STATE).withDescription('Melhor LQI de router/coordenador vizinho'),
         e.numeric('coordinator_lqi', ea.STATE).withDescription('LQI do coordenador (0 = nao e vizinho)'),
         e.numeric('strong_routers', ea.STATE).withDescription('Vizinhos router/coordenador com LQI >= 150'),

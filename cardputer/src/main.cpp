@@ -387,6 +387,41 @@ static void savePhase() {
 
 // arquivo com cabecalho de versao antiga: renomeia para <nome>_old<n>.csv
 static std::vector<String> g_hdrChecked;
+// Cabecalho que so ganhou colunas no fim (v0.9: quality,quality_why): copia o
+// arquivo com campos vazios, para os pontos ja medidos continuarem na PONTOS.
+// Escreve num .tmp e so troca no fim.
+static bool upgradeHeader(const char *path, const String &old, const char *header) {
+  size_t lo = old.length();
+  if (!lo || strncmp(header, old.c_str(), lo) != 0 || header[lo] != ',') return false;
+  int extra = 0;
+  for (const char *c = header + lo; *c; c++) extra += *c == ',';
+  String base = String(path).substring(0, strlen(path) - 4);
+  String tmp = base + ".tmp", bak = base + ".bak";
+  File in = SD.open(path);
+  if (!in) return false;
+  SD.remove(tmp);
+  File out = SD.open(tmp, FILE_WRITE);
+  if (!out) { in.close(); return false; }
+  in.readStringUntil('\n');
+  out.println(header);
+  String pad = String(",,,,,,,,").substring(0, extra);
+  bool ok = true;
+  while (in.available()) {
+    String l = in.readStringUntil('\n');
+    l.trim();
+    if (!l.length()) continue;
+    if (!out.println(l + pad)) { ok = false; break; }
+  }
+  in.close();
+  out.close();
+  if (!ok) { SD.remove(tmp); return false; }
+  SD.remove(bak);
+  if (!SD.rename(path, bak)) { SD.remove(tmp); return false; }
+  if (!SD.rename(tmp, path)) { SD.rename(bak, path); return false; }
+  SD.remove(bak);
+  return true;
+}
+
 static void checkHeader(const char *path, const char *header) {
   for (auto &c : g_hdrChecked) if (c == path) return;
   g_hdrChecked.push_back(path);
@@ -396,6 +431,7 @@ static void checkHeader(const char *path, const char *header) {
   f.close();
   h.trim();
   if (h == header) return;
+  if (upgradeHeader(path, h, header)) return;
   String base = String(path).substring(0, strlen(path) - 4);
   for (int i = 1; i < 100; i++) {
     String np = base + "_old" + i + ".csv";
@@ -659,7 +695,7 @@ static int splitCsv(char *s, char **f, int maxf) {
 }
 
 static void abOnHeartbeat(uint32_t fps);
-static void walkOnHeartbeat(uint32_t fps, uint32_t airUs);
+static void walkOnHeartbeat(uint32_t fps, uint32_t airUs, int ch);
 static void walkOnEd(int p50, int mx, int busy);
 struct ScanNet { int ch; uint16_t pan; uint64_t ext; int n, rssi; };
 static std::vector<ScanNet> g_scanNets;
@@ -701,7 +737,7 @@ static void handleLine(char *line) {
     g_framesTotal += g_fps;
     g_lastHb = millis();
     abOnHeartbeat(g_fps);
-    walkOnHeartbeat(g_fps, g_airUs);
+    walkOnHeartbeat(g_fps, g_airUs, atoi(f[2]));
   } else if (t == 'N' && n >= 5) {
     g_nState = f[1];
     g_nTx = strtoul(f[2], nullptr, 10);
@@ -999,6 +1035,8 @@ static uint32_t g_wStart = 0, g_wFrames0 = 0;
 static int g_beaconsSent = 0, g_edSent = 0;
 static uint32_t g_wkFrames = 0, g_wkAir = 0, g_wkH = 0;
 static int g_wkEdN = 0, g_wkEdP50Sum = 0, g_wkEdMax = -128, g_wkEdBusySum = 0;
+static int g_wkBadCh = 0;                      // heartbeats com o C6 em outro canal
+static uint32_t g_wkPk0 = 0, g_wkLost0 = 0;    // ESP-NOW no inicio do ponto
 
 struct WalkRes {
   int score, heardN, routersHeard, routersOk, routersGood;
@@ -1013,15 +1051,37 @@ struct WalkRes {
   int interf;                 // 0-100, -1 = sem dado
   uint32_t orgTotal;
   int talkIdx[8], talkN;      // quem mais gera trafego (origem)
+  int quality;                // Q_*; invalida = score -1
+  char why[32];
 };
 static WalkRes g_res;
 
-static void walkOnHeartbeat(uint32_t fps, uint32_t airUs) {
+static void walkOnHeartbeat(uint32_t fps, uint32_t airUs, int ch) {
   if (!g_walking) return;
   g_wkFrames += fps;
   g_wkAir += airUs;
   g_wkH++;
+  if (ch >= 11 && ch != g_channel) g_wkBadCh++;
 }
+
+// Qualidade da captura (v0.9; mesmas regras do core do Dial, zp_walk_quality):
+// invalida (sem nota) = link presente em menos de 20 dos 30 s ou C6 fora do
+// canal por 3 s ou mais; parcial (nota, marcada) = 20-26 s de link, ESP-NOW
+// perdeu mais de 10% ou menos de 3 das 4 leituras de ED. Link caido nao vira
+// "ponto morto".
+enum { Q_OK = 0, Q_PARCIAL = 1, Q_INVALIDA = 2 };
+static int walkQuality(int secs, int badCh, int edN, uint32_t rx, uint32_t lost, char *why, size_t n) {
+  uint32_t tot = rx + lost;
+  int loss = tot ? (int)(100 * lost / tot) : 0;
+  if (secs < 20) { snprintf(why, n, "link %d/30 s", secs); return Q_INVALIDA; }
+  if (badCh >= 3) { snprintf(why, n, "C6 fora do canal %d s", badCh); return Q_INVALIDA; }
+  if (secs < 27) { snprintf(why, n, "link %d/30 s", secs); return Q_PARCIAL; }
+  if (loss > 10) { snprintf(why, n, "ESP-NOW perdeu %d%%", loss); return Q_PARCIAL; }
+  if (edN < 3) { snprintf(why, n, "ED %d/4", edN); return Q_PARCIAL; }
+  why[0] = 0;
+  return Q_OK;
+}
+static const char *qualityText(int q) { return q == Q_INVALIDA ? "invalida" : q == Q_PARCIAL ? "parcial" : "ok"; }
 static void walkOnEd(int p50, int mx, int busy) {
   if (!g_walking) return;
   g_wkEdN++;
@@ -1061,6 +1121,8 @@ struct PtRow {
   String loc;
   int bScore = -1, bInterf = -1, bMmw = -1;
   int aScore = -1, aInterf = -1, aMmw = -1;
+  bool bPart = false, aPart = false;   // captura parcial
+  char bTr = 0, aTr = 0;               // 'c' cabo, 'e' ESP-NOW, 'd' Dial
 };
 static std::vector<PtRow> g_pt;
 static int g_ptSel = 0;
@@ -1092,6 +1154,7 @@ static void loadPontos() {
   String hdr = f.readStringUntil('\n');
   int cLoc = colOf(hdr, "location"), cPh = colOf(hdr, "phase"), cSc = colOf(hdr, "score");
   int cIn = colOf(hdr, "interf"), cMm = colOf(hdr, "mmw_orig_pct");
+  int cQ = colOf(hdr, "quality"), cTr = colOf(hdr, "transport");
   if (cLoc < 0 || cSc < 0) { f.close(); return; }
   char buf[400];
   char *fl[40];
@@ -1105,11 +1168,15 @@ static void loadPontos() {
     PtRow *r = ptFind(loc);
     if (!r) { PtRow nr; nr.loc = loc; g_pt.push_back(nr); r = &g_pt.back(); }
     bool base = cPh < 0 || nf <= cPh || strcmp(fl[cPh], "depois") != 0;
-    int sc = atoi(fl[cSc]);
+    int sc = fl[cSc][0] ? atoi(fl[cSc]) : -1;
     int in = (cIn >= 0 && nf > cIn) ? atoi(fl[cIn]) : -1;
     int mm = (cMm >= 0 && nf > cMm) ? (int)atof(fl[cMm]) : -1;
-    if (base) { r->bScore = sc; r->bInterf = in; r->bMmw = mm; }
-    else { r->aScore = sc; r->aInterf = in; r->aMmw = mm; }
+    const char *q = (cQ >= 0 && nf > cQ) ? fl[cQ] : "";
+    if (sc < 0 || !strcmp(q, "invalida")) continue;   // captura invalida nunca substitui medicao
+    bool part = !strcmp(q, "parcial");
+    char tr = (cTr >= 0 && nf > cTr) ? fl[cTr][0] : 0;
+    if (base) { r->bScore = sc; r->bInterf = in; r->bMmw = mm; r->bPart = part; r->bTr = tr; }
+    else { r->aScore = sc; r->aInterf = in; r->aMmw = mm; r->aPart = part; r->aTr = tr; }
   }
   f.close();
 }
@@ -1140,6 +1207,9 @@ static void walkStart(const String &loc) {
   g_wkFrames = g_wkAir = g_wkH = 0;
   g_wkEdN = g_wkEdP50Sum = g_wkEdBusySum = 0;
   g_wkEdMax = -128;
+  g_wkBadCh = 0;
+  g_wkPk0 = g_enowPk;
+  g_wkLost0 = g_enowLost;
   g_wifiAccPps = g_wifiAccN = 0;
   g_wifiAccMax = -127;
   g_note = "";
@@ -1200,6 +1270,10 @@ static void walkFinish() {
   int linkPart = constrain((r.best + 95) * 60 / 45, 0, 60);
   int redPart = std::min(r.routersOk, 4) * 10;
   r.score = linkPart + redPart;
+  uint32_t rx = 0, lost = 0;
+  if (g_transport == T_ENOW) { rx = g_enowPk - g_wkPk0; lost = g_enowLost - g_wkLost0; }
+  r.quality = walkQuality(r.secs, g_wkBadCh, g_wkEdN, rx, lost, r.why, sizeof(r.why));
+  if (r.quality == Q_INVALIDA) r.score = -1;
 
   if (g_sdOk) {
     String s = String(g_session) + "," + g_point + "," + g_loc + "," + millis() + "," +
@@ -1209,11 +1283,12 @@ static void walkFinish() {
                r.coord + "," + r.frames + "," + r.secs + "," + String(r.fps, 1) + "," +
                String(r.airPct, 1) + "," + String(r.mmwOrgPct, 1) + "," + String(r.mmwTxPct, 1) + "," +
                r.edP50 + "," + r.edMax + "," + r.edBusy + "," +
-               r.wifiCh + "," + r.wifiPps + "," + r.wifiMax + "," + r.interf;
+               r.wifiCh + "," + r.wifiPps + "," + r.wifiMax + "," + r.interf + "," +
+               qualityText(r.quality) + "," + r.why;
     appendLine("/zigbee/walk_summary.csv",
                "session,point,location,ms,phase,transport,score,routers_heard,routers_ok,routers_good,"
                "best_rssi,best,second_rssi,second,coord_rssi,frames,secs,fps,air_pct,mmw_orig_pct,mmw_tx_pct,"
-               "ed_p50,ed_max,ed_busy,wifi_ch,wifi_pps,wifi_max_rssi,interf",
+               "ed_p50,ed_max,ed_busy,wifi_ch,wifi_pps,wifi_max_rssi,interf,quality,quality_why",
                s);
     for (int i = 0; i < g_nh; i++) {
       Heard &h = g_h[i];
@@ -1229,7 +1304,7 @@ static void walkFinish() {
   }
   loadPontos();
   g_ws = W_RESULT;
-  if (r.score >= 50) { beep(2400, 80); delay(90); beep(3000, 120); }
+  if (r.quality != Q_INVALIDA && r.score >= 50) { beep(2400, 80); delay(90); beep(3000, 120); }
   else { beep(700, 300); }
 }
 
@@ -1326,10 +1401,32 @@ static void drawWalk() {
       canvas.setCursor(3, 15);
       canvas.print(g_loc);
       canvas.setTextSize(2);
-      canvas.setTextColor(scoreColor(r.score));
       canvas.setCursor(3, 25);
-      canvas.printf("%d %s", r.score, scoreText(r.score));
+      if (r.quality == Q_INVALIDA) {
+        canvas.setTextColor(TFT_ORANGE);
+        canvas.print("INVALIDA");
+      } else {
+        canvas.setTextColor(scoreColor(r.score));
+        canvas.printf("%d %s", r.score, scoreText(r.score));
+      }
       canvas.setTextSize(1);
+      if (r.quality == Q_INVALIDA) {
+        canvas.setTextColor(TFT_ORANGE);
+        canvas.setCursor(3, 44);
+        canvas.printf("captura invalida: %s", r.why);
+        canvas.setTextColor(TFT_LIGHTGREY);
+        canvas.setCursor(3, 56);
+        canvas.print("sem nota (link caido nao e ponto morto)");
+        canvas.setCursor(3, 66);
+        canvas.print("ENTER volta e meca este ponto de novo");
+        drawFooter("ENTER volta ao ponto");
+        return;
+      }
+      if (r.quality == Q_PARCIAL) {
+        canvas.setTextColor(TFT_ORANGE);
+        canvas.setCursor(3, 97);
+        canvas.printf("parcial: %s", r.why);
+      }
       canvas.setTextColor(TFT_LIGHTGREY);
       canvas.setCursor(130, 25);
       canvas.printf("routers %d", r.routersHeard);
@@ -1351,12 +1448,18 @@ static void drawWalk() {
         canvas.setTextColor(d >= 0 ? TFT_GREEN : TFT_RED);
         canvas.printf("antes %d -> agora %d (%+d)", pr->bScore, r.score, d);
         if (pr->bMmw >= 0) canvas.printf(" mmW %d%%", pr->bMmw);
+        // cabo = mediana por quadro; ESP-NOW/Dial = mediana de resumos de 1 s
+        bool nowCabo = g_transport != T_ENOW;
+        if (pr->bTr && (pr->bTr == 'c') != nowCabo) {
+          canvas.setTextColor(TFT_ORANGE);
+          canvas.print(nowCabo ? " !antes s/ cabo" : " !antes cabo");
+        }
       } else {
         canvas.setTextColor(TFT_DARKGREY);
         canvas.print(g_baseline ? "gravado como baseline" : "sem baseline deste ponto");
       }
       int y = 75;
-      for (int k = 0; k < r.topN && y < 106; k++, y += 10) {
+      for (int k = 0; k < r.topN && y < (r.quality == Q_PARCIAL ? 96 : 106); k++, y += 10) {
         canvas.setTextColor(rssiColor(r.topMed[k]));
         canvas.setCursor(3, y);
         canvas.printf("%4d", r.topMed[k]);
@@ -1441,8 +1544,8 @@ static void drawPontos() {
     canvas.setTextColor(sel ? TFT_CYAN : TFT_LIGHTGREY);
     canvas.setCursor(3, y);
     canvas.print(r.loc.substring(0, 24));
-    if (r.bScore >= 0) { canvas.setTextColor(scoreColor(r.bScore)); canvas.setCursor(156, y); canvas.printf("%3d", r.bScore); }
-    if (r.aScore >= 0) { canvas.setTextColor(scoreColor(r.aScore)); canvas.setCursor(192, y); canvas.printf("%3d", r.aScore); }
+    if (r.bScore >= 0) { canvas.setTextColor(scoreColor(r.bScore)); canvas.setCursor(156, y); canvas.printf("%3d%s", r.bScore, r.bPart ? "~" : ""); }
+    if (r.aScore >= 0) { canvas.setTextColor(scoreColor(r.aScore)); canvas.setCursor(186, y); canvas.printf("%3d%s", r.aScore, r.aPart ? "~" : ""); }
     if (r.bScore >= 0 && r.aScore >= 0) {
       int d = r.aScore - r.bScore;
       canvas.setTextColor(d >= 0 ? TFT_GREEN : TFT_RED);
@@ -2656,8 +2759,9 @@ static void handleKeys() {
         g_sel = 0;
         g_ws = W_INPUT;
         loadPontos();
+        int step = g_res.quality == Q_INVALIDA ? 0 : 1;   // invalida: fica no mesmo ponto
         for (int i = 0; i < (int)g_pt.size(); i++)   // ja deixa o proximo ponto escolhido
-          if (g_pt[i].loc.equalsIgnoreCase(done)) { g_ptSel = std::min(i + 1, (int)g_pt.size() - 1); break; }
+          if (g_pt[i].loc.equalsIgnoreCase(done)) { g_ptSel = std::min(i + step, (int)g_pt.size() - 1); break; }
         g_scr = SCR_PONTOS;
       }
     }

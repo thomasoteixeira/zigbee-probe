@@ -76,7 +76,7 @@
 #include "esp_zigbee_core.h"
 #include "ha/esp_zigbee_ha_standard.h"
 
-#define FW_VER      "0.8.0"
+#define FW_VER      "0.9.0"
 #define LINK_UART   UART_NUM_1
 #define LINK_TX     16      /* XIAO D6 */
 #define LINK_RX     17      /* XIAO D7 */
@@ -92,7 +92,7 @@
 #define MAX_NBR     48
 #define CL_TH       0xFC10  /* cluster proprio: telemetria do ZigRouter */
 #define ATTR_STATUS 0x0000  /* octet string com o pacote de estado (v1) */
-#define ST_LEN      22
+#define ST_LEN      25      /* v0.9: +3 bytes da versao do firmware (22-24) */
 #define REPORT_S    60      /* report do estado ao coordenador */
 #define PING_S      30      /* ping (ZDO IEEE_addr_req) ao coordenador */
 #define PING_N      10      /* janela de pings para % e latencia */
@@ -105,6 +105,7 @@ static volatile bool s_identify;
 static volatile bool s_btn_held;
 static volatile bool s_led_en = true;
 static volatile uint32_t s_nlme, s_leaves;
+static bool s_ver_reported;            /* swBuildId reportado nesta entrada na rede */
 static volatile int16_t s_temp_dc = 0x7fff;   /* decimos de grau */
 static uint8_t s_ant_ext = 1;                 /* antena externa por padrao (U.FL) */
 static temperature_sensor_handle_t s_tsens;
@@ -259,6 +260,7 @@ void esp_zb_app_signal_handler(esp_zb_app_signal_t *sig)
         break;
     case ESP_ZB_ZDO_SIGNAL_LEAVE:
         s_leaves++;
+        s_ver_reported = false;
         s_state = 1;
         outf("OK,ZB saiu da rede, procurando de novo");
         esp_zb_scheduler_alarm((esp_zb_callback_t)steer_cb, ESP_ZB_BDB_MODE_NETWORK_STEERING, 3000);
@@ -489,6 +491,11 @@ static void telem_task(void *arg)
             q[12] = nl & 0xff; q[13] = nl >> 8; q[14] = sc;
             q[15] = up & 0xff; q[16] = (up >> 8) & 0xff; q[17] = (up >> 16) & 0xff; q[18] = up >> 24;
             q[20] = s_ant_ext; q[21] = strong;
+            {   /* versao do firmware: o converter atualiza o softwareBuildID do Z2M */
+                unsigned vM = 0, vm = 0, vp = 0;
+                sscanf(FW_VER, "%u.%u.%u", &vM, &vm, &vp);
+                q[22] = vM; q[23] = vm; q[24] = vp;
+            }
             if (esp_zb_lock_acquire(pdMS_TO_TICKS(500))) {
                 esp_zb_get_tx_power(&txp);
                 q[19] = (uint8_t)txp;
@@ -502,6 +509,15 @@ static void telem_task(void *arg)
                 r.direction = ESP_ZB_ZCL_CMD_DIRECTION_TO_CLI;
                 r.attributeID = ATTR_STATUS;
                 esp_zb_zcl_report_attr_cmd_req(&r);
+                /* versao (swBuildId) uma vez por entrada na rede: o Z2M so le
+                   o Basic na entrevista e continuava mostrando a versao antiga
+                   depois de regravar; o report atualiza o softwareBuildID */
+                if (!s_ver_reported) {
+                    esp_zb_zcl_report_attr_cmd_t v = r;
+                    v.clusterID = ESP_ZB_ZCL_CLUSTER_ID_BASIC;
+                    v.attributeID = ESP_ZB_ZCL_ATTR_BASIC_SW_BUILD_ID;
+                    if (esp_zb_zcl_report_attr_cmd_req(&v) == ESP_OK) s_ver_reported = true;
+                }
                 esp_zb_lock_release();
             }
         }
