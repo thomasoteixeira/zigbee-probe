@@ -1,4 +1,7 @@
 # Name,   Type, SubType, Offset,   Size
+# v0.9.11: dois slots, o app se atualiza sozinho (grava o outro e reinicia nele).
+# So vale gravando a imagem completa (esptool 0x0); sob o M5Launcher vale a tabela dele.
 nvs,      data, nvs,     0x9000,   0x5000
 otadata,  data, ota,     0xe000,   0x2000
 app0,     app,  ota_0,   0x10000,  0x300000
+app1,     app,  ota_1,   0x310000, 0x300000

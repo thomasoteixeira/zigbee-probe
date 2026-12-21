@@ -88,7 +88,7 @@
 #include "esp_zigbee_core.h"
 #include "ha/esp_zigbee_ha_standard.h"
 
-#define FW_VER      "0.9.10"
+#define FW_VER      "0.9.11"
 #define LINK_UART   UART_NUM_1
 #define LINK_TX     16      /* XIAO D6 */
 #define LINK_RX     17      /* XIAO D7 */
@@ -619,22 +619,36 @@ static void enter_download(void)
     esp_restart();
 }
 
-static bool slot_has_app(esp_partition_subtype_t sub)
+/* v0.9.11: sonda e router podem estar em qualquer um dos dois slots (a
+   gravacao sem fio troca os dois de lugar). Acha o app pelo nome do projeto. */
+static const esp_partition_t *slot_named(const char *name, esp_app_desc_t *out)
 {
-    const esp_partition_t *p = esp_partition_find_first(ESP_PARTITION_TYPE_APP, sub, NULL);
-    esp_app_desc_t d;
-    return p && esp_ota_get_partition_description(p, &d) == ESP_OK;
+    const esp_partition_subtype_t subs[] = {ESP_PARTITION_SUBTYPE_APP_OTA_0, ESP_PARTITION_SUBTYPE_APP_OTA_1};
+    for (int i = 0; i < 2; i++) {
+        const esp_partition_t *p = esp_partition_find_first(ESP_PARTITION_TYPE_APP, subs[i], NULL);
+        esp_app_desc_t d;
+        if (p && esp_ota_get_partition_description(p, &d) == ESP_OK && !strcmp(d.project_name, name)) {
+            if (out) *out = d;
+            return p;
+        }
+    }
+    return NULL;
+}
+
+static void boot_slot(const esp_partition_t *p, const char *what)
+{
+    esp_err_t e = esp_ota_set_boot_partition(p);
+    if (e != ESP_OK) { outf("ERR,APP %s %s", p->label, esp_err_to_name(e)); return; }
+    outf("OK,APP %s, reiniciando", what);
+    vTaskDelay(pdMS_TO_TICKS(200));
+    esp_restart();
 }
 
 static void to_probe(void)
 {
-    const esp_partition_t *p = esp_partition_find_first(ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_OTA_0, NULL);
-    if (!p) { outf("ERR,APP sem particao da sonda"); return; }
-    esp_err_t e = esp_ota_set_boot_partition(p);
-    if (e != ESP_OK) { outf("ERR,APP %s", esp_err_to_name(e)); return; }
-    outf("OK,APP sonda, reiniciando");
-    vTaskDelay(pdMS_TO_TICKS(200));
-    esp_restart();
+    const esp_partition_t *p = slot_named("zigprobe", NULL);
+    if (!p) { outf("ERR,APP sem sonda no outro slot"); return; }
+    boot_slot(p, "sonda");
 }
 
 static void zb_leave(void)
@@ -660,8 +674,9 @@ static void handle_cmd(char *line)
     if (!strcmp(line, "PING")) {
         outf("OK,PONG ZigRouter " FW_VER);
     } else if (!strcmp(line, "APP")) {
-        outf("OK,APP router " FW_VER ", slot sonda: %s",
-             slot_has_app(ESP_PARTITION_SUBTYPE_APP_OTA_0) ? "tem app" : "vazio");
+        esp_app_desc_t d;
+        if (slot_named("zigprobe", &d)) outf("OK,APP router " FW_VER " / sonda %.31s", d.version);
+        else outf("OK,APP router " FW_VER " / sonda vazio");
     } else if (!strcmp(line, "APP PROBE") || !strcmp(line, "APP SONDA")) {
         to_probe();
     } else if (!strcmp(line, "APP ROUTER")) {

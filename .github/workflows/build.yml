@@ -85,6 +85,8 @@ jobs:
           R=c6-router/.pio/build/xiao_c6_router
           cmp c6-probe/partitions.csv c6-router/partitions.csv
           cp $R/firmware.bin dist/C6-zigrouter-0x1A0000.bin
+          # app solto da sonda: o Cardputer manda pelo ESP-NOW (sonda + router sem cabo)
+          cp $B/firmware.bin dist/C6-zigprobe-app.bin
           python -m esptool image-info dist/C6-zigrouter-0x1A0000.bin | grep -iE "valid|Chip ID"
           # otadata apontando para ota_1 (seq 2): a imagem completa do router ja liga no router
           python - <<'PY'
@@ -117,6 +119,7 @@ jobs:
           mkdir -p "$P/3-SD-raiz/zigbee/c6"
           cp dist/C6-zigprobe-gravar-pelo-Mac-0x0.bin "$P/3-SD-raiz/zigbee/c6/zigprobe-completo-0x0.bin"
           cp dist/C6-zigrouter-0x1A0000.bin "$P/3-SD-raiz/zigbee/c6/zigrouter-0x1A0000.bin"
+          cp dist/C6-zigprobe-app.bin "$P/3-SD-raiz/zigbee/c6/zigprobe-app.bin"
           cp README.md "$P/"
           # converter do Z2M e cartao do HA para o ZigRouter
           mkdir -p "$P/4-Z2M-e-HA"
@@ -140,7 +143,7 @@ jobs:
             gh release upload "$TAG" dist/* --clobber
           else
             gh release create "$TAG" dist/* --title "Zigbee Field v${VERSION}" \
-              --notes "Build ${GITHUB_SHA::7} (run ${GITHUB_RUN_NUMBER}). CARDPUTER-zigbee-field.bin: instale pelo Launcher (SD ou OTA da WebUI). CARDPUTER-zigbee-field-completo-esptool-0x0.bin: so pelo esptool em 0x0, substitui o Launcher. C6-zigprobe-*.bin: grave no XIAO C6 pelo Mac (esptool-js, 0x0) ou pelo Cardputer (tela SIST). C6-zigrouter-completo-0x0.bin: C6 que vai ser router (liga no ZigRouter; a sonda fica no outro slot). C6-zigrouter-0x1A0000.bin: so o app do router (o Cardputer grava pela SIST). Da v0.5 em diante o Cardputer baixa tudo sozinho (SIST, u/d)."
+              --notes "Build ${GITHUB_SHA::7} (run ${GITHUB_RUN_NUMBER}). CARDPUTER-zigbee-field-completo-esptool-0x0.bin: grave 1 vez pelo Chrome/esptool em 0x0 (substitui o Launcher) e dai em diante o Cardputer se atualiza sozinho (Sistema > Atualizar, ENTER). CARDPUTER-zigbee-field.bin: app para o Launcher. C6-zigprobe-*.bin: grave no XIAO C6 pelo Mac (esptool-js, 0x0) ou pelo Cardputer (tela SIST). C6-zigrouter-completo-0x0.bin: C6 que vai ser router (liga no ZigRouter; a sonda fica no outro slot). C6-zigrouter-0x1A0000.bin: so o app do router (o Cardputer grava pela SIST). Na v0.9.11 o ENTER da tela Atualizar baixa, grava o C6 (sonda + router juntos) e o proprio Cardputer."
           fi
 
       - name: Guarda binarios no branch builds (para analise)

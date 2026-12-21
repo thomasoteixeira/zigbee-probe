@@ -108,7 +108,7 @@
 #include "soc/soc.h"
 #include "soc/lp_aon_reg.h"
 
-#define FW_VER      "0.9.10"
+#define FW_VER      "0.9.11"
 #define LINK_UART   UART_NUM_1
 #define LINK_TX     16      /* XIAO D6 */
 #define LINK_RX     17      /* XIAO D7 */
@@ -654,11 +654,11 @@ static void fw_task(void *arg)
             if (open && p.off == size) { fw_ack('B', 0, 0); continue; }
             if (open) { esp_ota_abort(h); open = false; s_fw_busy = false; enow_apply_win(); }
             last_end = -1;
-            part = esp_partition_find_first(ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_OTA_1, NULL);
+            part = esp_ota_get_next_update_partition(NULL);   /* o slot que nao esta rodando */
             if (!part || p.off == 0 || p.off > part->size) { fw_ack('B', 2, 0); continue; }
             s_fw_busy = true;
             enow_win_awake();
-            outf("OK,FW apagando slot do router (%" PRIu32 " bytes)", p.off);
+            outf("OK,FW apagando %s (%" PRIu32 " bytes)", part->label, p.off);
             esp_err_t e = esp_ota_begin(part, p.off, &h);
             if (e != ESP_OK) {
                 s_fw_busy = false; enow_apply_win();
@@ -687,7 +687,7 @@ static void fw_task(void *arg)
             if (next != size) esp_ota_abort(h);
             open = false; s_fw_busy = false; enow_apply_win();
             last_end = e == ESP_OK ? 0 : 4;
-            if (e == ESP_OK) outf("OK,FW router gravado e conferido (%" PRIu32 " bytes)", size);
+            if (e == ESP_OK) outf("OK,FW app gravado e conferido (%" PRIu32 " bytes)", size);
             else outf("ERR,FW imagem %s", esp_err_to_name(e));
             fw_ack('E', last_end, next);
         } else if (p.op == 'X') {
@@ -885,34 +885,54 @@ static void enter_download(void)
     esp_restart();
 }
 
-static bool slot_has_app(esp_partition_subtype_t sub)
+/* v0.9.11: sonda e router podem estar em qualquer um dos dois slots (a
+   gravacao sem fio troca os dois de lugar). Acha o app pelo nome do projeto. */
+static const esp_partition_t *slot_named(const char *name, esp_app_desc_t *out)
 {
-    const esp_partition_t *p = esp_partition_find_first(ESP_PARTITION_TYPE_APP, sub, NULL);
-    esp_app_desc_t d;
-    return p && esp_ota_get_partition_description(p, &d) == ESP_OK;
+    const esp_partition_subtype_t subs[] = {ESP_PARTITION_SUBTYPE_APP_OTA_0, ESP_PARTITION_SUBTYPE_APP_OTA_1};
+    for (int i = 0; i < 2; i++) {
+        const esp_partition_t *p = esp_partition_find_first(ESP_PARTITION_TYPE_APP, subs[i], NULL);
+        esp_app_desc_t d;
+        if (p && esp_ota_get_partition_description(p, &d) == ESP_OK && !strcmp(d.project_name, name)) {
+            if (out) *out = d;
+            return p;
+        }
+    }
+    return NULL;
+}
+
+static void boot_slot(const esp_partition_t *p, const char *what)
+{
+    esp_err_t e = esp_ota_set_boot_partition(p);
+    if (e != ESP_OK) { outf("ERR,APP %s %s", p->label, esp_err_to_name(e)); return; }
+    outf("OK,APP %s, reiniciando", what);
+    vTaskDelay(pdMS_TO_TICKS(200));
+    esp_restart();
 }
 
 static void app_info(void)
 {
     /* sem virgula: o Cardputer guarda o campo inteiro */
-    const esp_partition_t *p = esp_partition_find_first(ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_OTA_1, NULL);
     esp_app_desc_t d;
-    if (p && esp_ota_get_partition_description(p, &d) == ESP_OK)
-        outf("OK,APP sonda %s / router %.31s", FW_VER, d.version);
-    else
-        outf("OK,APP sonda %s / router vazio", FW_VER);
+    if (slot_named("zigrouter", &d)) outf("OK,APP sonda %s / router %.31s", FW_VER, d.version);
+    else outf("OK,APP sonda %s / router vazio", FW_VER);
 }
 
 static void app_switch(bool router)
 {
-    const esp_partition_t *p = esp_partition_find_first(ESP_PARTITION_TYPE_APP,
-        router ? ESP_PARTITION_SUBTYPE_APP_OTA_1 : ESP_PARTITION_SUBTYPE_APP_OTA_0, NULL);
-    if (!p) { outf("ERR,APP sem particao (grave o C6 completo de novo)"); return; }
-    esp_err_t e = esp_ota_set_boot_partition(p);
-    if (e != ESP_OK) { outf("ERR,APP %s %s", p->label, esp_err_to_name(e)); return; }
-    outf("OK,APP %s, reiniciando", router ? "router" : "sonda");
-    vTaskDelay(pdMS_TO_TICKS(200));
-    esp_restart();
+    if (!router) { outf("OK,APP sonda (ja esta)"); return; }
+    const esp_partition_t *p = slot_named("zigrouter", NULL);
+    if (!p) { outf("ERR,APP sem router no outro slot"); return; }
+    boot_slot(p, "router");
+}
+
+/* APP NEXT: liga o app do outro slot, seja qual for (gravacao sem fio da sonda) */
+static void app_next(void)
+{
+    const esp_partition_t *p = esp_ota_get_next_update_partition(NULL);
+    esp_app_desc_t d;
+    if (!p || esp_ota_get_partition_description(p, &d) != ESP_OK) { outf("ERR,APP outro slot vazio"); return; }
+    boot_slot(p, d.project_name);
 }
 
 /* ----------------------------------------------------------- comandos */
@@ -980,6 +1000,8 @@ static void handle_cmd(char *line)
         app_switch(true);
     } else if (!strcmp(line, "APP PROBE") || !strcmp(line, "APP SONDA")) {
         app_switch(false);
+    } else if (!strcmp(line, "APP NEXT")) {
+        app_next();
     } else if (!strcmp(line, "KA")) {
         /* keepalive: so atualiza o "ultimo sinal" */
     } else if (!strcmp(line, "PING")) {

@@ -39,10 +39,13 @@
 #include "freertos/stream_buffer.h"
 #include "espflash.h"
 #include "ghupdate.h"
+#include <Update.h>
+#include <esp_ota_ops.h>
+#include <esp_app_desc.h>
 #include <esp_mac.h>
 #include "zp_core.h"   // core comum com o Dial (core/ deste repo)
 
-#define APP_VER "0.9.10"
+#define APP_VER "0.9.11"
 
 // ---------------------------------------------------------------- config
 // Analise (linhas da sonda, quem foi ouvido, ponto, nota, CSV) no core comum
@@ -228,7 +231,6 @@ static void loadConfig() {
       if (c >= 11 && c <= 26) { g_channel = c; g_chAuto = false; }
     } else if (l.startsWith("pan=")) { g_pan = strtoul(l.substring(4).c_str(), nullptr, 16); g_panSet = true; }
     else if (l.startsWith("rotation=")) g_rotation = l.substring(9).toInt();
-    else if (l.startsWith("tls_insecure=")) ghupdate::insecure = l.substring(13).toInt() == 1;
   }
   f.close();
 }
@@ -1777,22 +1779,29 @@ static void runScan() {
 }
 
 // ------------------------------------------------------------ tela SIST
-// Atualizacao sem computador:
-//   n  rede Wi-Fi (lista, senha digitada; fica em /zigbee/wifi.txt)
-//   u  procura a ultima release no GitHub
-//   d  baixa: Cardputer -> /firmwares, C6 -> /zigbee/c6 (confere SHA-256)
-//   c  grava a sonda no C6 pelo cabo (imagem completa em 0x0)
-//   t  grava o ZigRouter no slot do router (0x1A0000)
-//   a  troca o app do C6 (sonda <-> router)
-//   ENTER depois de baixar o Cardputer: reinicia para instalar pelo Launcher
+// Atualizacao sem computador (v0.9.11):
+//   ENTER  atualiza tudo: procura a release, baixa o que mudou (confere
+//          SHA-256), grava o C6 (sonda + router juntos) e por ultimo o
+//          proprio Cardputer, que reinicia na versao nova
+//   u      so procura    c  so o C6    n  rede Wi-Fi    a  sonda <-> router
+// C6 pelo cabo: ROM do C6, sonda (imagem com bootloader, 0x0) + router (0x1A0000).
+// C6 sem fio (ESP-NOW): a sonda grava a sonda nova no outro slot, liga nela, e a
+// sonda nova grava o router no slot que sobrou (os dois trocam de lugar; sonda e
+// router se acham pelo nome do projeto desde a 0.9.11).
+// Cardputer: grava o outro slot de app (Update) e reinicia. Sob o M5Launcher nao
+// ha outro slot: ai baixa para /firmwares e instala pelo Launcher (ou grava 1 vez
+// a imagem completa pelo esptool em 0x0 e dai em diante ele se atualiza sozinho).
 static const char *C6_PROBE_FILE = "/zigbee/c6/zigprobe-completo-0x0.bin";
+static const char *C6_PROBE_APP_FILE = "/zigbee/c6/zigprobe-app.bin";
 static const char *C6_ROUTER_FILE = "/zigbee/c6/zigrouter-0x1A0000.bin";
+static const char *CARD_FILE = "/firmwares/zigbee-field.bin";
 static const char *ASSET_CARD = "CARDPUTER-zigbee-field.bin";
 static const char *ASSET_C6 = "C6-zigprobe-gravar-pelo-Mac-0x0.bin";
+static const char *ASSET_C6_APP = "C6-zigprobe-app.bin";
 static const char *ASSET_ROUTER = "C6-zigrouter-0x1A0000.bin";
 static const uint32_t C6_ROUTER_OFFSET = 0x1A0000;
 
-enum SistState { SI_MENU, SI_WIFI_LIST, SI_WIFI_PASS, SI_BUSY, SI_C6_BOOT };
+enum SistState { SI_MENU, SI_WIFI_LIST, SI_WIFI_PASS };
 static SistState g_si = SI_MENU;
 static String g_wSsid, g_wPass;
 static std::vector<String> g_wList;
@@ -1801,8 +1810,7 @@ static String g_siMsg = "";
 static uint16_t g_siMsgColor = TFT_LIGHTGREY;
 static ghupdate::Release g_rel;
 static bool g_relOk = false;
-static String g_cardFile = "";       // Cardputer baixado, esperando o Launcher
-static char g_c6Kind = 'p';           // p = gravar sonda, t = ZigRouter
+static bool g_siChecked = false;     // ja procurou nesta sessao (ao abrir a tela)
 
 static void siMsg(const String &m, uint16_t c = TFT_LIGHTGREY) { g_siMsg = m; g_siMsgColor = c; }
 
@@ -1825,25 +1833,48 @@ static void saveWifi() {
   f.close();
 }
 
-// barra de progresso desenhada direto (as operacoes bloqueiam o loop)
+static int verNum(const String &v) {
+  int a = 0, b = 0, c = 0;
+  sscanf(v.c_str(), "%d.%d.%d", &a, &b, &c);
+  return a * 10000 + b * 100 + c;
+}
+// versao do router que a sonda informou ("sonda X / router Y"); "" = nao sabe
+static String c6RouterVer() {
+  int i = g_c6App.indexOf("router ");
+  if (i < 0) return "";
+  String v = g_c6App.substring(i + 7);
+  int sp = v.indexOf(' ');
+  if (sp > 0) v = v.substring(0, sp);
+  return v == "vazio" ? String("") : v;
+}
+static String c6ProbeVer() { return g_isRouter ? String("") : g_probeVer; }
+
+// barra de progresso desenhada direto (as operacoes bloqueiam o loop); DEL cancela
 static const char *g_progTitle = "";
+static String g_progStep = "";
 static void drawProgress(const char *stage, uint32_t done, uint32_t total) {
   static uint32_t lastDraw = 0;
   if (done < total && millis() - lastDraw < 150) return;
   lastDraw = millis();
+  M5Cardputer.update();
+  if (M5Cardputer.Keyboard.isPressed() && M5Cardputer.Keyboard.keysState().del) ghupdate::cancel = true;
   canvas.fillSprite(TFT_BLACK);
-  drawHeader("ATUALIZAR / GRAVAR C6");
+  drawHeader("ATUALIZAR");
+  canvas.setTextColor(TFT_YELLOW);
+  canvas.setCursor(3, 18);
+  canvas.print(g_progStep);
   canvas.setTextColor(TFT_WHITE);
-  canvas.setCursor(3, 22);
+  canvas.setCursor(3, 32);
   canvas.print(g_progTitle);
   canvas.setTextColor(TFT_CYAN);
-  canvas.setCursor(3, 40);
-  canvas.printf("%s  %lu / %lu KB", stage, (unsigned long)(done / 1024), (unsigned long)(total / 1024));
-  canvas.drawRect(10, 58, 220, 10, TFT_DARKGREY);
-  if (total) canvas.fillRect(11, 59, (uint32_t)(218ULL * std::min(done, total) / total), 8, TFT_CYAN);
+  canvas.setCursor(3, 48);
+  if (total > 4096) canvas.printf("%s  %lu / %lu KB", stage, (unsigned long)(done / 1024), (unsigned long)(total / 1024));
+  else canvas.print(stage);
+  canvas.drawRect(10, 62, 220, 10, TFT_DARKGREY);
+  if (total) canvas.fillRect(11, 63, (uint32_t)(218ULL * std::min(done, total) / total), 8, TFT_CYAN);
   canvas.setTextColor(TFT_DARKGREY);
-  canvas.setCursor(3, 80);
-  canvas.print("nao desligue nada");
+  canvas.setCursor(3, 84);
+  canvas.print(ghupdate::cancel ? "cancelando..." : "nao desligue nada   DEL cancela");
   canvas.pushSprite(0, 0);
 }
 
@@ -1854,8 +1885,8 @@ static bool wifiConnect() {
   WiFi.mode(WIFI_STA);
   WiFi.begin(g_wSsid.c_str(), g_wPass.c_str());
   uint32_t t0 = millis();
-  while (WiFi.status() != WL_CONNECTED && millis() - t0 < 15000) {
-    drawProgress("conectando", millis() - t0, 15000);
+  while (WiFi.status() != WL_CONNECTED && millis() - t0 < 15000 && !ghupdate::cancel) {
+    drawProgress("conectando no Wi-Fi", millis() - t0, 15000);
     delay(100);
   }
   if (WiFi.status() != WL_CONNECTED) {
@@ -1871,94 +1902,71 @@ static void wifiRelease() {
   if (!g_noProbe) wifiMonStart();
 }
 
-static void checkUpdate() {
-  g_progTitle = "Procurando atualizacao no GitHub";
-  if (!wifiConnect()) return;
-  drawProgress("consultando", 0, 1);
+static bool checkUpdateConnected() {
+  drawProgress("consultando o GitHub", 0, 1);
   String err;
   g_relOk = ghupdate::fetchLatest(g_rel, err);
-  wifiRelease();
-  if (!g_relOk) { siMsg("erro: " + err, TFT_RED); return; }
-  if (g_rel.version == APP_VER) siMsg("ja esta na ultima: v" + g_rel.version, TFT_GREEN);
-  else siMsg("nova: v" + g_rel.version + " (atual v" APP_VER ")  d baixa", TFT_YELLOW);
+  if (!g_relOk) siMsg("GitHub: " + err, TFT_RED);
+  return g_relOk;
 }
 
-static void downloadAll() {
-  if (!g_relOk) { siMsg("procure antes (u)", TFT_ORANGE); return; }
-  if (!g_sdOk) { siMsg("sem SD", TFT_RED); return; }
-  const ghupdate::Asset *sums = ghupdate::findAsset(g_rel, "SHA256SUMS.txt");
-  if (!sums) { siMsg("release sem SHA256SUMS.txt", TFT_RED); return; }
-  g_progTitle = "Baixando a release";
+static void checkUpdate() {
+  ghupdate::cancel = false;
+  g_progStep = "Procurando atualizacao";
+  g_progTitle = "";
   if (!wifiConnect()) return;
-  String err, sumsTxt;
-  if (!ghupdate::fetchText(sums->url, sumsTxt, err)) { wifiRelease(); siMsg("SHA256SUMS: " + err, TFT_RED); return; }
+  bool ok = checkUpdateConnected();
+  wifiRelease();
+  if (!ok) return;
+  if (g_rel.version == APP_VER) siMsg("ja esta na ultima: v" + g_rel.version, TFT_GREEN);
+  else siMsg("nova: v" + g_rel.version + "  ENTER atualiza tudo", TFT_YELLOW);
+}
+
+// baixa os arquivos que faltam ou mudaram (o que ja esta no SD com o hash certo fica)
+static bool fetchFiles(bool card, String &err) {
+  const ghupdate::Asset *sums = ghupdate::findAsset(g_rel, "SHA256SUMS.txt");
+  if (!sums) { err = "release sem SHA256SUMS.txt"; return false; }
+  String sumsTxt;
+  if (!ghupdate::fetchText(sums->url, sumsTxt, err)) { err = "SHA256SUMS: " + err; return false; }
   SD.mkdir("/firmwares");
   SD.mkdir("/zigbee/c6");
-  struct Item { const char *asset; String path; const char *title; } items[] = {
-    {ASSET_C6, C6_PROBE_FILE, "C6 sonda (completo)"},
+  struct Item { const char *asset; const char *path; const char *title; } items[] = {
+    {ASSET_C6, C6_PROBE_FILE, "C6 sonda (cabo)"},
+    {ASSET_C6_APP, C6_PROBE_APP_FILE, "C6 sonda (sem fio)"},
     {ASSET_ROUTER, C6_ROUTER_FILE, "C6 ZigRouter"},
-    {ASSET_CARD, "/firmwares/zigbee-field-v" + g_rel.version + ".bin", "Cardputer"},
+    {ASSET_CARD, CARD_FILE, "Cardputer"},
   };
-  // v0.9.7: conjunto inteiro ou nada. Falta arquivo ou hash = nem comeca;
-  // baixa tudo em .part e so troca os arquivos quando os tres conferem.
-  String fails;
   for (auto &it : items) {
-    if (!ghupdate::findAsset(g_rel, it.asset)) fails += String(it.title) + ": falta na release; ";
-    else if (!ghupdate::sumFor(sumsTxt, it.asset).length()) fails += String(it.title) + ": sem hash; ";
+    if (!card && it.path == CARD_FILE) continue;
+    const ghupdate::Asset *a = ghupdate::findAsset(g_rel, it.asset);
+    String want = ghupdate::sumFor(sumsTxt, it.asset);
+    if (!a || !want.length()) { err = String(it.title) + ": falta na release"; return false; }
+    g_progTitle = it.title;
+    if (SD.exists(it.path) && ghupdate::fileSha(it.path, drawProgress) == want) continue;   // ja baixado
+    String e;
+    if (!ghupdate::download(*a, it.path, want, drawProgress, e)) { err = String(it.title) + ": " + e; return false; }
   }
-  int ok = 0, n = sizeof(items) / sizeof(items[0]);
-  if (!fails.length()) {
-    for (auto &it : items) {
-      g_progTitle = it.title;
-      String e;
-      if (!ghupdate::download(*ghupdate::findAsset(g_rel, it.asset), it.path.c_str(),
-                              ghupdate::sumFor(sumsTxt, it.asset), drawProgress, e, false)) {
-        fails += String(it.title) + ": " + e + "; ";
-        break;
-      }
-      ok++;
-    }
-  }
-  if (ok == n) {
-    for (auto &it : items)
-      if (!ghupdate::commitPart(it.path.c_str())) { fails += String("nao trocou ") + it.path + "; "; ok = 0; }
-    if (ok) g_cardFile = items[2].path;
-  } else {
-    for (auto &it : items) SD.remove(it.path + ".part");
-    ok = 0;
-  }
-  wifiRelease();
-  if (ok == n) {
-    siMsg(g_cardFile.length() ? "baixado e conferido. ENTER reinicia p/ o Launcher" : "baixado e conferido", TFT_GREEN);
-    beep(2400, 80);
-  } else {
-    siMsg("nada trocado. " + fails, TFT_RED);
-    beep(700, 300);
-  }
+  return true;
 }
 
 // procura a ROM do C6 nos 4 pares de pinos (ou so no par que ja funciona)
 static bool c6Sync(espflash::Flasher &fl, uint32_t ms) {
   const int pairs[][2] = {{15, 13}, {13, 15}, {1, 2}, {2, 1}};
   uint32_t t0 = millis();
-  while (millis() - t0 < ms) {
+  while (millis() - t0 < ms && !ghupdate::cancel) {
     for (auto &p : pairs) {
       if (g_linkRx >= 0 && (p[0] != g_linkRx || p[1] != g_linkTx)) continue;
       Link.end();
       Link.setRxBufferSize(2048);
       Link.begin(115200, SERIAL_8N1, p[0], p[1]);
-      drawProgress("procurando a ROM", millis() - t0, ms);
+      drawProgress("procurando a ROM do C6", millis() - t0, ms);
       if (fl.sync(1200)) { g_linkRx = p[0]; g_linkTx = p[1]; return true; }
-      M5Cardputer.update();
-      if (M5Cardputer.Keyboard.isPressed() && M5Cardputer.Keyboard.keysState().del) return false;
     }
   }
   return false;
 }
 
-// ---- v0.9.1: grava o slot do router (ota_1) sem cabo. A sonda recebe a
-// imagem pelo ESP-NOW e grava com esp_ota_*; esp_ota_end confere checksum e
-// SHA-256 antes de aceitar. Pacote "ZF2" 'F' op off32 dados (ver c6-probe).
+// O C6 pelo ESP-NOW: pacote "ZF2" 'F' op off32 dados (ver c6-probe).
 static void fwSend(uint8_t op, uint32_t off, const uint8_t *d, int n) {
   uint8_t b[9 + 240];
   memcpy(b, ENOW_MAGIC, 3);
@@ -1983,102 +1991,202 @@ static bool fwXfer(uint8_t op, uint32_t off, const uint8_t *d, int n, uint32_t e
   return false;
 }
 
-static bool flashRouterEnow(File &f) {
+// mantem o link vivo enquanto uma operacao longa espera (ESP-NOW, KA)
+static void pumpLink() {
+  pollLink();
+  enowCmdTick();
+  enowLinkTick();
+  static uint32_t ka = 0;
+  if (millis() - ka > 3000) { ka = millis(); linkSend("KA"); }
+}
+static void waitCmds(uint32_t ms) {
+  uint32_t t = millis();
+  while ((g_cmdBusy || !g_cmdQ.empty()) && millis() - t < ms) { enowCmdTick(); delay(5); }
+}
+
+// manda uma imagem de app para o outro slot da sonda (ela confere no fim)
+static bool sendAppEnow(const char *path, String &err) {
+  File f = SD.open(path);
+  if (!f) { err = String("falta ") + path; return false; }
   uint32_t size = f.size();
-  g_progTitle = "ZigRouter sem fio (ESP-NOW)";
-  uint32_t t1 = millis();
-  while ((g_cmdBusy || !g_cmdQ.empty()) && millis() - t1 < 4000) { enowCmdTick(); delay(5); }
-  String err;
-  uint32_t t0 = millis();
-  drawProgress("a sonda apaga o slot do router", 0, 1);
+  waitCmds(4000);
+  drawProgress("a sonda apaga o outro slot", 0, 1);
   bool ok = fwXfer('B', size, nullptr, 0, 150, 45000);
-  if (!ok) err = "C6 nao respondeu (sonda precisa ser 0.9.6+)";
+  if (!ok) err = "C6 nao respondeu";
   else if (g_fwAckSt == 5) { ok = false; err = "sonda ocupada por outro controlador"; }
-  else if (g_fwAckSt) { ok = false; err = "C6 sem slot do router (grave o C6 completo)"; }
+  else if (g_fwAckSt) { ok = false; err = "C6 sem o outro slot (grave pelo cabo)"; }
   static uint8_t buf[240];
   uint32_t off = 0, k = 0;
   int stall = 0;
   while (ok && off < size) {
+    if (ghupdate::cancel) { ok = false; err = "cancelado"; break; }
     f.seek(off);
     int n = f.read(buf, std::min<uint32_t>(sizeof(buf), size - off));
     if (n <= 0) { ok = false; err = "erro lendo o SD"; break; }
-    if (!fwXfer('D', off, buf, n, 40, 4000)) { ok = false; err = "C6 parou de responder em " + String(off); break; }
+    if (!fwXfer('D', off, buf, n, 40, 4000)) { ok = false; err = "C6 parou de responder em " + String(off / 1024) + " KB"; break; }
     if (g_fwAckSt == 5) { ok = false; err = "sonda ocupada por outro controlador"; break; }
     if (g_fwAckSt) { ok = false; err = "C6: erro gravando (" + String(g_fwAckSt) + ")"; break; }
     uint32_t nx = g_fwAckOff;
     if (nx == off || nx > size) {
-      if (++stall > 60) { ok = false; err = "C6 nao avanca em " + String(off); }
+      if (++stall > 60) { ok = false; err = "C6 nao avanca em " + String(off / 1024) + " KB"; }
       continue;
     }
     stall = 0;
     off = nx;
-    if (++k % 16 == 0 || off == size) {
-      drawProgress("enviando", off, size);
-      M5Cardputer.update();
-      if (M5Cardputer.Keyboard.isPressed() && M5Cardputer.Keyboard.keysState().del) { ok = false; err = "cancelado"; }
-    }
+    if (++k % 16 == 0 || off == size) drawProgress("enviando pelo ar", off, size);
   }
+  f.close();
   if (ok) {
-    drawProgress("a sonda confere a imagem", size, size);
+    drawProgress("o C6 confere a imagem", size, size);
     ok = fwXfer('E', size, nullptr, 0, 300, 15000);
     if (!ok) err = "C6 nao confirmou o fim";
-    else if (g_fwAckSt) { ok = false; err = g_fwAckSt == 4 ? "imagem recusada pelo C6 (SHA/checksum)" : "C6 status " + String(g_fwAckSt); }
+    else if (g_fwAckSt) { ok = false; err = g_fwAckSt == 4 ? "imagem recusada pelo C6" : "C6 status " + String(g_fwAckSt); }
   }
   if (!ok) fwSend('X', 0, nullptr, 0);
-  if (ok) {
-    siMsg(String("router gravado e conferido em ") + (millis() - t0) / 1000 + " s. a = liga o router", TFT_GREEN);
-    linkSend("APP");   // atualiza "app do C6" com a versao do slot do router
-    beep(2400, 80); delay(90); beep(3000, 120);
-  } else {
-    siMsg("falhou: " + err, TFT_RED);
-    beep(700, 300);
-  }
   return ok;
 }
 
-static void flashC6(char kind) {
-  const char *path = kind == 't' ? C6_ROUTER_FILE : C6_PROBE_FILE;
-  uint32_t off = kind == 't' ? C6_ROUTER_OFFSET : 0;
-  File f = SD.open(path);
-  if (!f) { siMsg(String("falta ") + path + " (d baixa)", TFT_RED); g_si = SI_MENU; return; }
-  if (kind == 't' && g_transport == T_ENOW) {   // sem cabo: a sonda grava o slot
-    flashRouterEnow(f);
-    f.close();
-    g_si = SI_MENU;
-    return;
-  }
-  g_progTitle = kind == 't' ? "Gravando o ZigRouter no C6" : "Gravando a sonda no C6";
-  // C6 rodando sonda/router v0.5+ pelo cabo: reinicia sozinho no bootloader
-  if (g_transport != T_NONE && millis() - g_lastHb < 5000) {
-    linkSend("DL");
-    uint32_t t1 = millis();   // no ESP-NOW o comando espera a janela do C6
-    while (g_transport == T_ENOW && (g_cmdBusy || !g_cmdQ.empty()) && millis() - t1 < 4000) { enowCmdTick(); delay(5); }
-    delay(400);
-  }
-  espflash::Flasher fl(Link);
+// espera a sonda voltar (depois de reiniciar) numa versao
+static bool waitProbe(const String &ver, uint32_t ms) {
   uint32_t t0 = millis();
+  while (millis() - t0 < ms && !ghupdate::cancel) {
+    pumpLink();
+    if (!g_isRouter && g_probeVer == ver && millis() - g_lastHb < 3000) return true;
+    drawProgress("esperando o C6 reiniciar", millis() - t0, ms);
+    delay(20);
+  }
+  return false;
+}
+
+// Sonda e router juntos. Retorna true se gravou (ou ja estava em dia).
+static bool installC6(String &err) {
+  String nv = g_rel.version;
+  if (g_transport == T_ENOW) {
+    if (verNum(g_probeVer) < 906) { err = "sonda v" + g_probeVer + " antiga: grave 1 vez pelo cabo ou Chrome"; return false; }
+    if (c6ProbeVer() != nv) {
+      g_progTitle = "1/2 sonda nova (sem fio)";
+      if (!sendAppEnow(C6_PROBE_APP_FILE, err)) { err = "sonda: " + err; return false; }
+      linkSend(verNum(g_probeVer) >= 911 ? "APP NEXT" : "APP ROUTER");   // liga o slot recem-gravado
+      waitCmds(4000);
+      if (!waitProbe(nv, 60000)) { err = "a sonda nova nao voltou (veja o LED do C6)"; return false; }
+    }
+    g_progTitle = "2/2 ZigRouter (sem fio)";
+    if (!sendAppEnow(C6_ROUTER_FILE, err)) { err = "router: " + err; return false; }
+    linkSend("APP");
+    return true;
+  }
+  // cabo: pela ROM do C6
+  File fp = SD.open(C6_PROBE_FILE), fr = SD.open(C6_ROUTER_FILE);
+  if (!fp || !fr) { err = "falta o arquivo do C6 no SD"; return false; }
+  if (g_transport != T_NONE && millis() - g_lastHb < 5000) { linkSend("DL"); delay(400); }
+  espflash::Flasher fl(Link);
+  g_progTitle = "C6 pelo cabo";
   bool ok = c6Sync(fl, 20000);
   if (ok) ok = fl.changeBaud(460800);
   if (ok) ok = fl.attach();
   if (ok) ok = fl.setParams(4 * 1024 * 1024);
-  if (ok) ok = fl.flashFile(f, off, drawProgress);
-  f.close();
+  if (ok) { g_progTitle = "1/2 sonda (cabo)"; ok = fl.flashFile(fp, 0, drawProgress); }
+  if (ok) { g_progTitle = "2/2 ZigRouter (cabo)"; ok = fl.flashFile(fr, C6_ROUTER_OFFSET, drawProgress); }
+  fp.close();
+  fr.close();
   if (ok) fl.reboot();
+  if (!ok) err = ghupdate::cancel ? String("cancelado") : fl.err.length() ? fl.err : String("C6 nao entrou na gravacao");
   Link.end();
-  if (ok) {
-    siMsg(String("C6 gravado em ") + (millis() - t0) / 1000 + " s. ENTER reinicia o Cardputer", TFT_GREEN);
-    beep(2400, 80); delay(90); beep(3000, 120);
-  } else {
-    siMsg("falhou: " + fl.err + ". ENTER reinicia", TFT_RED);
-    beep(700, 300);
+  g_linkOk = false;   // o Cardputer procura o C6 de novo
+  return ok;
+}
+
+// o outro slot de app esta livre para o proprio Cardputer? (nao apaga o Launcher)
+static bool selfSlot(const esp_partition_t **out, String &why) {
+  const esp_partition_t *run = esp_ota_get_running_partition();
+  const esp_partition_t *nx = esp_ota_get_next_update_partition(NULL);
+  if (!nx || nx == run) { why = "sem 2o slot (rodando pelo Launcher)"; return false; }
+  esp_app_desc_t d;
+  if (esp_ota_get_partition_description(nx, &d) == ESP_OK &&
+      strcmp(d.project_name, esp_app_get_description()->project_name) != 0) {
+    why = String("o outro slot tem '") + d.project_name + "'";
+    return false;
   }
-  g_cardFile = "";
-  g_si = SI_MENU;
-  g_c6Kind = 'r';   // depois de gravar, ENTER reinicia o Cardputer
+  *out = nx;
+  return true;
+}
+
+static bool selfUpdate(String &err) {
+  File f = SD.open(CARD_FILE);
+  if (!f) { err = "falta o arquivo"; return false; }
+  uint32_t size = f.size();
+  g_progTitle = "Cardputer";
+  if (!Update.begin(size, U_FLASH)) { err = String("Update: ") + Update.errorString(); f.close(); return false; }
+  static uint8_t buf[4096];
+  uint32_t done = 0;
+  int n;
+  while ((n = f.read(buf, sizeof(buf))) > 0) {
+    if (Update.write(buf, n) != (size_t)n) { err = String("gravando: ") + Update.errorString(); break; }
+    done += n;
+    drawProgress("gravando o app novo", done, size);
+  }
+  f.close();
+  if (done != size) { Update.abort(); if (!err.length()) err = "erro lendo o SD"; return false; }
+  if (!Update.end(true)) { err = String("conferindo: ") + Update.errorString(); return false; }
+  return true;
+}
+
+// ENTER: tudo de uma vez. c: so o C6.
+static void updateAll(bool onlyC6) {
+  ghupdate::cancel = false;
+  if (!g_sdOk) { siMsg("sem SD", TFT_RED); return; }
+  g_progStep = onlyC6 ? "Atualizando o C6" : "Atualizando tudo";
+  g_progTitle = "";
+  String err;
+  if (!wifiConnect()) return;
+  bool ok = checkUpdateConnected();
+  String nv = g_rel.version;
+  bool c6On = g_transport != T_NONE && millis() - g_lastHb < 5000;
+  bool cardNew = !onlyC6 && ok && nv != APP_VER;
+  bool c6New = ok && (!c6On || c6ProbeVer() != nv || c6RouterVer() != nv);
+  if (ok) ok = fetchFiles(cardNew, err);
+  wifiRelease();
+  if (!ok) { if (err.length()) siMsg(err, TFT_RED); beep(700, 300); return; }
+
+  String done;
+  // C6 primeiro (o Cardputer reinicia no fim)
+  if (c6New) {
+    if (c6On || onlyC6) {
+      if (!installC6(err)) {
+        siMsg("C6 falhou: " + err, TFT_RED);
+        beep(700, 300);
+        return;
+      }
+      done += "C6 ok. ";
+    } else {
+      done += "C6 nao conectado (c grava depois). ";
+    }
+  } else {
+    done += "C6 em dia. ";
+  }
+  if (cardNew) {
+    const esp_partition_t *slot;
+    String why;
+    if (!selfSlot(&slot, why)) {
+      siMsg(done + "Cardputer: " + why + ". Instale /firmwares/zigbee-field.bin pelo Launcher", TFT_ORANGE);
+      beep(700, 300);
+      return;
+    }
+    g_progStep = "Atualizando o Cardputer";
+    if (!selfUpdate(err)) { siMsg(done + "Cardputer falhou: " + err, TFT_RED); beep(700, 300); return; }
+    beep(2400, 80); delay(90); beep(3000, 120);
+    String fim = "pronto, reiniciando na v" + nv;
+    drawProgress(fim.c_str(), 1, 1);
+    delay(1500);
+    ESP.restart();
+  }
+  siMsg(done + (onlyC6 ? "" : "Cardputer em dia."), TFT_GREEN);
+  beep(2400, 80); delay(90); beep(3000, 120);
 }
 
 static void sistOpenWifiList() {
-  g_progTitle = "Procurando redes Wi-Fi";
+  g_progStep = "Procurando redes Wi-Fi";
+  g_progTitle = "";
   drawProgress("varrendo", 0, 1);
   wifiMonStop();
   WiFi.mode(WIFI_STA);
@@ -2098,7 +2206,7 @@ static void sistOpenWifiList() {
 }
 
 static void drawSist() {
-  drawHeader("ATUALIZAR / GRAVAR C6");
+  drawHeader("ATUALIZAR");
   canvas.setTextColor(TFT_LIGHTGREY);
   if (g_si == SI_WIFI_LIST) {
     canvas.setCursor(3, 15);
@@ -2129,60 +2237,28 @@ static void drawSist() {
     drawFooter("ENTER salva  DEL apaga");
     return;
   }
-  if (g_si == SI_C6_BOOT) {
-    canvas.setTextColor(TFT_YELLOW);
-    canvas.setCursor(3, 16);
-    canvas.print(g_c6Kind == 't' ? "Gravar ZIGROUTER no C6" : "Gravar SONDA no C6");
-    canvas.setTextColor(TFT_WHITE);
-    canvas.setCursor(3, 30);
-    if (g_c6Kind == 't' && g_transport == T_ENOW) {
-      int vM = 0, vm = 0, vp = 0;
-      sscanf(g_probeVer.c_str(), "%d.%d.%d", &vM, &vm, &vp);
-      if (vM * 10000 + vm * 100 + vp < 906) {   // sonda sem gravacao pelo ar com dono (0.9.6)
-        canvas.setTextColor(TFT_RED);
-        canvas.printf("A sonda no C6 e v%s: ela nao\nrecebe o router pelo ar (so 0.9.6+).\n\n", g_probeVer.c_str());
-        canvas.setTextColor(TFT_WHITE);
-        canvas.print("Grave a SONDA nova 1 vez: Chrome\n(C6-zigrouter-completo-0x0.bin)\nou cabo D6/D7 + tecla c.");
-        drawFooter("DEL volta");
-        return;
-      }
-      canvas.print("Sem cabo, pelo ESP-NOW: a sonda grava\no slot do router e confere (~1 min).\n");
-      canvas.print("A sonda continua no C6; depois\n'a' liga o router.\n");
-      canvas.setTextColor(TFT_DARKGREY);
-      canvas.printf("\nSonda %02X:%02X:%02X v%s", g_c6mac[3], g_c6mac[4], g_c6mac[5], g_probeVer.c_str());
-      drawFooter("ENTER grava  DEL volta");
-      return;
-    }
-    canvas.print("Precisa do cabo (D6/D7/GND).\n\n");
-    if (g_transport != T_NONE && millis() - g_lastHb < 5000) {
-      canvas.print("O C6 esta respondendo: ele entra\nsozinho no modo de gravacao.\n");
-      canvas.setTextColor(TFT_DARKGREY);
-      canvas.print("\nSe falhar: segure BOOT no C6, aperte\nRESET, solte BOOT e tente de novo.");
-    } else {
-      canvas.print("1a vez ou C6 sem resposta:\n segure BOOT no C6,\n aperte e solte RESET,\n solte BOOT.");
-    }
-    drawFooter("ENTER grava (~40 s)  DEL volta");
-    return;
-  }
-  // menu
-  canvas.setCursor(3, 15);
-  canvas.printf("Cardputer v%s   C6 %s%s", APP_VER, g_isRouter ? "" : "sonda ", g_probeVer.c_str());
-  canvas.setCursor(3, 25);
-  canvas.printf("app do C6: %s", g_c6App.c_str());
-  canvas.setCursor(3, 35);
-  canvas.printf("Wi-Fi: %s", g_wSsid.length() ? g_wSsid.c_str() : "(nao configurado)");
-  canvas.setCursor(3, 45);
-  if (g_relOk) canvas.printf("GitHub: v%s (%d arquivos)", g_rel.version.c_str(), (int)g_rel.assets.size());
-  else canvas.print("GitHub: -");
-  canvas.setCursor(3, 55);
-  canvas.printf("SD c6: sonda %s  router %s", SD.exists(C6_PROBE_FILE) ? "ok" : "--", SD.exists(C6_ROUTER_FILE) ? "ok" : "--");
-  canvas.setTextColor(TFT_CYAN);
-  canvas.setCursor(3, 68);
-  canvas.print("n rede  u procura  d baixa\nc grava sonda  t grava ZigRouter\na troca app do C6 (sonda/router)");
+  String nv = g_relOk ? g_rel.version : String("");
+  auto line = [&](int y, const char *what, const String &cur) {
+    canvas.setCursor(3, y);
+    bool fresh = nv.length() && cur == nv;
+    canvas.setTextColor(TFT_LIGHTGREY);
+    canvas.print(what);
+    canvas.setTextColor(!nv.length() ? TFT_LIGHTGREY : fresh ? TFT_GREEN : TFT_YELLOW);
+    canvas.print(cur.length() ? cur : String("--"));
+    if (nv.length() && !fresh) canvas.printf(" -> %s", nv.c_str());
+  };
+  line(15, "Cardputer  ", String(APP_VER));
+  bool c6On = g_transport != T_NONE && millis() - g_lastHb < 5000;
+  line(25, "C6 sonda   ", c6On ? c6ProbeVer() : String("(sem C6)"));
+  line(35, "C6 router  ", c6On ? c6RouterVer() : String(""));
+  canvas.setTextColor(TFT_DARKGREY);
+  canvas.setCursor(3, 46);
+  canvas.printf("Wi-Fi %s  C6 por %s", g_wSsid.length() ? g_wSsid.c_str() : "(n configura)",
+                g_transport == T_ENOW ? "ESP-NOW" : g_transport == T_UART ? "cabo" : "-");
   canvas.setTextColor(g_siMsgColor);
-  canvas.setCursor(3, 100);
+  canvas.setCursor(3, 60);
   canvas.print(g_siMsg);
-  drawFooter("` volta");
+  drawFooter("ENTER atualiza tudo  u procura  c C6  n rede  a app");
 }
 
 static void sistKeys(Keyboard_Class::KeysState &ks) {
@@ -2199,48 +2275,34 @@ static void sistKeys(Keyboard_Class::KeysState &ks) {
     for (char c : ks.word) if (g_wPass.length() < 63) g_wPass += c;
     if (ks.del && g_wPass.length()) g_wPass.remove(g_wPass.length() - 1);
     if (ks.enter) {
-      g_progTitle = "Testando a rede";
+      ghupdate::cancel = false;
+      g_progStep = "Testando a rede";
+      g_progTitle = "";
       if (wifiConnect()) { wifiRelease(); saveWifi(); siMsg("Wi-Fi ok e salvo", TFT_GREEN); }
       g_si = SI_MENU;
     }
     return;
   }
-  if (g_si == SI_C6_BOOT) {
-    if (ks.del) { g_si = SI_MENU; return; }
-    if (ks.enter) {
-      int vM = 0, vm = 0, vp = 0;
-      sscanf(g_probeVer.c_str(), "%d.%d.%d", &vM, &vm, &vp);
-      if (g_c6Kind == 't' && g_transport == T_ENOW && vM * 10000 + vm * 100 + vp < 906) return;
-      flashC6(g_c6Kind);
-    }
-    return;
-  }
-  if (ks.enter) {
-    if (g_c6Kind == 'r' || g_cardFile.length()) {
-      // reinicia: o Launcher instala o arquivo de /firmwares
-      canvas.fillSprite(TFT_BLACK);
-      canvas.setTextColor(TFT_WHITE);
-      canvas.setCursor(4, 40);
-      if (g_cardFile.length()) canvas.printf("No Launcher, instale pelo SD:\n %s", g_cardFile.c_str());
-      else canvas.print("Reiniciando...");
-      canvas.pushSprite(0, 0);
-      delay(2500);
-      ESP.restart();
-    }
-    return;
-  }
+  if (ks.enter) { updateAll(false); return; }
   for (char c : ks.word) {
     if (c == 'n') sistOpenWifiList();
     else if (c == 'u') checkUpdate();
-    else if (c == 'd') downloadAll();
-    else if (c == 'c' || c == 't') { g_c6Kind = c == 't' ? 't' : 'p'; g_si = SI_C6_BOOT; }
+    else if (c == 'c') updateAll(true);
     else if (c == 'a') {
       if (g_transport == T_NONE) { siMsg("C6 nao conectado", TFT_RED); continue; }
-      bool router = g_c6App.startsWith("router");
+      bool router = g_c6App.startsWith("router") || g_isRouter;
       linkSend(router ? "APP PROBE" : "APP ROUTER");
       siMsg(router ? "pedindo: voltar para a sonda" : "pedindo: trocar para o router", TFT_YELLOW);
     }
   }
+}
+
+// abrir a tela procura a release uma vez por sessao (se o Wi-Fi esta configurado)
+static void sistOnOpen() {
+  if (g_siChecked || !g_wSsid.length()) return;
+  g_siChecked = true;
+  checkUpdate();
+  if (g_transport != T_NONE) linkSend("APP");
 }
 
 // ------------------------------------------------------------ tela ROUTER
@@ -2541,7 +2603,7 @@ static void menuOpen(int i) {
     return;
   }
   switch (i) {
-    case 0: g_scr = SCR_SIST; break;
+    case 0: g_scr = SCR_SIST; sistOnOpen(); break;
     case 1: g_scr = SCR_LINK; break;
     case 2: toggleMon(); break;
     case 3: toggleRaw(); break;
