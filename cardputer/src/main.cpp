@@ -40,7 +40,7 @@
 #include "espflash.h"
 #include "ghupdate.h"
 
-#define APP_VER "0.9.8"
+#define APP_VER "0.9.9"
 
 // ---------------------------------------------------------------- config
 static uint8_t  g_channel = 25;
@@ -195,6 +195,7 @@ static bool isRouterish(const Heard &h) {
 }
 
 static bool g_walking = false;
+static bool g_ckSeen = false;   // ja veio linha com checksum: dai em diante e obrigatorio
 
 static void addSample(uint16_t a, int rssi, int lqi, int n = 1) {
   if (a == 0xffff || a == 0xfffe) return;
@@ -663,6 +664,7 @@ static void findProbe() {
   const int target = wifiChForZigbee(g_channel);
   bool enow = enowStart(ENOW_MEET_CH);
   int k = 0;
+  g_ckSeen = false;   // outra sonda pode ser antiga (sem checksum)
   for (int round = 0; !g_linkOk; round++) {
     for (auto &p : pairs) {
       // o C6 pode ter ficado no canal de trabalho (Cardputer reiniciou): alterna
@@ -726,8 +728,9 @@ static int splitCsv(char *s, char **f, int maxf) {
 }
 
 static void abOnHeartbeat(uint32_t fps);
-static void walkOnHeartbeat(uint32_t fps, uint32_t airUs, int ch);
-static void walkOnEd(int p50, int mx, int busy);
+static void walkOnHeartbeat(uint32_t fps, uint32_t airUs, int ch, long upS);
+static void walkOnEd(int ch, int n, int p50, int mx, int busy);
+static void abOnOk(const char *txt);
 struct ScanNet { int ch; uint16_t pan; uint64_t ext; int n, rssi; };
 static std::vector<ScanNet> g_scanNets;
 static bool g_scanBusy = false;
@@ -735,16 +738,26 @@ static uint32_t g_airUs = 0;
 static int g_edLastP50 = -128, g_edLastBusy = -1;
 static uint32_t g_ckBad = 0;
 
-// confere e remove o "*XX" do fim; linha sem checksum (firmware antigo) passa
+// confere e remove o "*XX" do fim; linha sem checksum so passa enquanto o
+// firmware do outro lado nunca mandou checksum (sonda antiga)
 static bool checkCk(char *line) {
   char *st = strrchr(line, '*');
-  if (!st) return true;
+  if (!st) return !g_ckSeen;
   if (strlen(st) != 3) return false;
   uint8_t ck = 0;
   for (char *c = line; c < st; c++) ck ^= (uint8_t)*c;
   if (ck != (uint8_t)strtoul(st + 1, nullptr, 16)) return false;
   *st = 0;
+  g_ckSeen = true;
   return true;
+}
+
+// v0.9.9: linha com canal fora de 11-26 ou RSSI fora de -128..0 esta corrompida;
+// durante a medicao, linha de outro canal nao entra no ponto
+static bool frameOk(const char *chs, const char *rssis) {
+  int ch = atoi(chs), rssi = atoi(rssis);
+  if (ch < 11 || ch > 26 || rssi < -128 || rssi > 0) return false;
+  return !(g_walking && ch != g_channel);
 }
 
 static void handleLine(char *line) {
@@ -768,7 +781,7 @@ static void handleLine(char *line) {
     g_framesTotal += g_fps;
     g_lastHb = millis();
     abOnHeartbeat(g_fps);
-    walkOnHeartbeat(g_fps, g_airUs, atoi(f[2]));
+    walkOnHeartbeat(g_fps, g_airUs, atoi(f[2]), n >= 10 ? atol(f[9]) : -1);
   } else if (t == 'N' && n >= 5) {
     g_nState = f[1];
     g_nTx = strtoul(f[2], nullptr, 10);
@@ -776,6 +789,7 @@ static void handleLine(char *line) {
     if (n >= 8) { g_nWinInt = atoi(f[6]); g_nWinLen = atoi(f[7]); }
   } else if (t == 'R' && n >= 10) {
     // resumo de 1 s por origem (modo ESP-NOW)
+    if (!frameOk(f[1], f[5])) return;
     uint16_t src = strtoul(f[2], nullptr, 16);
     uint16_t pan = strtoul(f[3], nullptr, 16);
     int cnt = atoi(f[4]);
@@ -793,18 +807,20 @@ static void handleLine(char *line) {
     }
   } else if (t == 'O' && f[0][1] == 0 && n >= 5) {
     // quadros de dados por origem NWK (modo ESP-NOW)
+    if (!frameOk(f[1], "0")) return;
     if (strtoul(f[3], nullptr, 16) != g_pan) return;
     addOrg(strtoul(f[2], nullptr, 16), atoi(f[4]));
   } else if (t == 'I' && n >= 8) {
     if (atoi(f[2]) <= 0) return;
     g_edLastP50 = atoi(f[4]);
     g_edLastBusy = atoi(f[7]);
-    walkOnEd(g_edLastP50, atoi(f[6]), g_edLastBusy);
+    walkOnEd(atoi(f[1]), atoi(f[2]), g_edLastP50, atoi(f[6]), g_edLastBusy);
   } else if (t == 'P' && n >= 6) {
     ScanNet sn = {atoi(f[1]), (uint16_t)strtoul(f[2], nullptr, 16), strtoull(f[3], nullptr, 16),
                   atoi(f[4]), atoi(f[5])};
     if (g_scanNets.size() < 16) g_scanNets.push_back(sn);
   } else if (t == 'D' && n >= 12) {
+    if (!frameOk(f[1], f[2])) return;
     uint16_t pan = strtoul(f[4], nullptr, 16);
     if (pan != g_pan) return;
     int rssi = atoi(f[2]), lqi = atoi(f[3]);
@@ -822,12 +838,14 @@ static void handleLine(char *line) {
       }
     }
   } else if (t == 'C' && n >= 8) {
+    if (!frameOk(f[1], f[2])) return;
     if (f[5][0] == 'x') return;
     uint16_t pan = strtoul(f[4], nullptr, 16);
     if (pan != g_pan && pan != 0xffff) return;
     addSample(strtoul(f[5], nullptr, 16), atoi(f[2]), atoi(f[3]));
     if (n >= 9) addTx(strtoul(f[5], nullptr, 16), 1, atoi(f[8]));
   } else if (t == 'B' && n >= 10) {
+    if (!frameOk(f[1], f[2])) return;
     uint16_t pan = strtoul(f[4], nullptr, 16);
     if (pan != g_pan) return;
     uint16_t src = strtoul(f[5], nullptr, 16);
@@ -844,6 +862,7 @@ static void handleLine(char *line) {
   } else if (t == 'O' && f[0][1] == 'K' && n >= 2) {
     // OK,APP sonda ... / OK,APP router ...
     if (!strncmp(f[1], "APP ", 4)) g_c6App = String(f[1] + 4);
+    abOnOk(f[1]);
   } else if (t == 'Z' && n >= 16) {
     // ZigRouter: Z,ver,estado,ch,pan,short,tx,ant,viz,routers,filhos,melhor,temp_dC,up,nlme,saidas
     g_isRouter = true;
@@ -1065,6 +1084,7 @@ static int g_resPage = 0;
 static uint32_t g_wStart = 0, g_wFrames0 = 0;
 static int g_beaconsSent = 0, g_edSent = 0;
 static uint32_t g_wkFrames = 0, g_wkAir = 0, g_wkH = 0;
+static long g_wkLastUp = -1;                    // up_s do ultimo H contado (sonda >= 0.9.9)
 static int g_wkEdN = 0, g_wkEdP50Sum = 0, g_wkEdMax = -128, g_wkEdBusySum = 0;
 static int g_wkBadCh = 0;                      // heartbeats com o C6 em outro canal
 static uint32_t g_wkPk0 = 0, g_wkLost0 = 0;    // ESP-NOW no inicio do ponto
@@ -1087,12 +1107,18 @@ struct WalkRes {
 };
 static WalkRes g_res;
 
-static void walkOnHeartbeat(uint32_t fps, uint32_t airUs, int ch) {
+// v0.9.9: conta segundos distintos (up_s da sonda; repetido nao conta) e
+// segundo com o C6 em outro canal nao entra em quadros/airtime
+static void walkOnHeartbeat(uint32_t fps, uint32_t airUs, int ch, long upS) {
   if (!g_walking) return;
+  if (upS >= 0) {
+    if (upS == g_wkLastUp) return;
+    g_wkLastUp = upS;
+  }
+  if (ch >= 11 && ch != g_channel) { g_wkBadCh++; return; }
   g_wkFrames += fps;
   g_wkAir += airUs;
   g_wkH++;
-  if (ch >= 11 && ch != g_channel) g_wkBadCh++;
 }
 
 // Qualidade da captura (v0.9; mesmas regras do core do Dial, zp_walk_quality):
@@ -1104,8 +1130,8 @@ enum { Q_OK = 0, Q_PARCIAL = 1, Q_INVALIDA = 2 };
 static int walkQuality(int secs, int badCh, int edN, uint32_t rx, uint32_t lost, char *why, size_t n) {
   uint32_t tot = rx + lost;
   int loss = tot ? (int)(100 * lost / tot) : 0;
-  if (secs < 20) { snprintf(why, n, "link %d/30 s", secs); return Q_INVALIDA; }
   if (badCh >= 3) { snprintf(why, n, "C6 fora do canal %d s", badCh); return Q_INVALIDA; }
+  if (secs < 20) { snprintf(why, n, "link %d/30 s", secs); return Q_INVALIDA; }
   if (secs < 27) { snprintf(why, n, "link %d/30 s", secs); return Q_PARCIAL; }
   if (loss > 10) { snprintf(why, n, "ESP-NOW perdeu %d%%", loss); return Q_PARCIAL; }
   if (edN < 3) { snprintf(why, n, "ED %d/4", edN); return Q_PARCIAL; }
@@ -1113,8 +1139,9 @@ static int walkQuality(int secs, int badCh, int edN, uint32_t rx, uint32_t lost,
   return Q_OK;
 }
 static const char *qualityText(int q) { return q == Q_INVALIDA ? "invalida" : q == Q_PARCIAL ? "parcial" : "ok"; }
-static void walkOnEd(int p50, int mx, int busy) {
-  if (!g_walking) return;
+// leitura de ED so vale no canal medido e com 20+ amostras
+static void walkOnEd(int ch, int n, int p50, int mx, int busy) {
+  if (!g_walking || ch != g_channel || n < 20) return;
   g_wkEdN++;
   g_wkEdP50Sum += p50;
   g_wkEdMax = std::max(g_wkEdMax, mx);
@@ -1236,6 +1263,7 @@ static void walkStart(const String &loc) {
   g_wFrames0 = g_framesTotal;
   g_beaconsSent = g_edSent = 0;
   g_wkFrames = g_wkAir = g_wkH = 0;
+  g_wkLastUp = -1;
   g_wkEdN = g_wkEdP50Sum = g_wkEdBusySum = 0;
   g_wkEdMax = -128;
   g_wkBadCh = 0;
@@ -1305,6 +1333,11 @@ static void walkFinish() {
   if (g_transport == T_ENOW) { rx = g_enowPk - g_wkPk0; lost = g_enowLost - g_wkLost0; }
   r.quality = walkQuality(r.secs, g_wkBadCh, g_wkEdN, rx, lost, r.why, sizeof(r.why));
   if (r.quality == Q_INVALIDA) r.score = -1;
+  // sem monitor Wi-Fi a interferencia e so a do ED: registra, nao muda a qualidade
+  if (g_wifiAccN == 0 && r.quality != Q_INVALIDA) {
+    size_t l = strlen(r.why);
+    snprintf(r.why + l, sizeof(r.why) - l, "%ssem Wi-Fi", l ? "; " : "");
+  }
 
   if (g_sdOk) {
     String s = String(g_session) + "," + g_point + "," + g_loc + "," + millis() + "," +
@@ -1822,8 +1855,8 @@ struct AbTest {
   uint32_t t0;
   uint32_t fpsSum[2], fpsN[2];
   uint32_t pk0, lost0, enRx, enLost;
-  bool measuring;
-  float cap, enLoss, tot;
+  bool measuring, acked;
+  float cap, enLoss, tot;     // -1 = indeterminado (fase sem dado ou sem confirmacao)
 };
 static AbTest g_ab;
 
@@ -1834,10 +1867,20 @@ static void abOnHeartbeat(uint32_t fps) {
   g_ab.fpsN[k]++;
 }
 
+// a fase so mede depois que a sonda confirmou o ENOW ON/OFF
+static void abOnOk(const char *txt) {
+  if (!g_ab.active || g_ab.acked) return;
+  if (g_ab.phase % 2 ? !strncasecmp(txt, "ENOW ON", 7) : !strcmp(txt, "ENOW OFF")) {
+    g_ab.acked = true;
+    g_ab.t0 = millis();
+  }
+}
+
 static void abPhase(int k) {
   g_ab.phase = k;
   g_ab.t0 = millis();
   g_ab.measuring = false;
+  g_ab.acked = false;
   linkSend(k % 2 ? "ENOW ON" : "ENOW OFF");
 }
 
@@ -1856,6 +1899,8 @@ static void abStart() {
   beep(1800, 60);
 }
 
+static String pctOrBlank(float v) { return v < 0 ? String("") : String(v * 100, 1); }
+
 static void abStop(bool done) {
   g_ab.active = false;
   linkSend("ENOW OFF");
@@ -1863,10 +1908,11 @@ static void abStop(bool done) {
   if (!done) { setStatus("A/B cancelado"); return; }
   float fa = g_ab.fpsN[0] ? (float)g_ab.fpsSum[0] / g_ab.fpsN[0] : 0;
   float fb = g_ab.fpsN[1] ? (float)g_ab.fpsSum[1] / g_ab.fpsN[1] : 0;
-  g_ab.cap = fa > 0 ? std::max(0.0f, 1.0f - fb / fa) : 0;
+  // falta de dado = indeterminado, nunca 0% (perfeito)
+  g_ab.cap = (fa > 0 && g_ab.fpsN[1]) ? std::max(0.0f, 1.0f - fb / fa) : -1;
   uint32_t tot = g_ab.enRx + g_ab.enLost;
-  g_ab.enLoss = tot ? (float)g_ab.enLost / tot : (g_ab.fpsN[1] ? 1.0f : 0);
-  g_ab.tot = 1.0f - (1.0f - g_ab.cap) * (1.0f - g_ab.enLoss);
+  g_ab.enLoss = tot ? (float)g_ab.enLost / tot : (g_ab.fpsN[1] ? 1.0f : -1);
+  g_ab.tot = (g_ab.cap < 0 || g_ab.enLoss < 0) ? -1 : 1.0f - (1.0f - g_ab.cap) * (1.0f - g_ab.enLoss);
   g_ab.have = true;
   if (g_sdOk) {
     appendLine("/zigbee/ab_test.csv",
@@ -1874,11 +1920,11 @@ static void abStop(bool done) {
                "enow_rx,enow_perdidos,perda_enow,perda_total",
                String(g_session) + "," + millis() + "," + g_channel + "," + g_enowCh + "," +
                    WIN_PRESETS[g_winPreset].i + "," + WIN_PRESETS[g_winPreset].w + "," +
-                   String(fa, 1) + "," + String(fb, 1) + "," + String(g_ab.cap * 100, 1) + "," +
-                   g_ab.enRx + "," + g_ab.enLost + "," + String(g_ab.enLoss * 100, 1) + "," +
-                   String(g_ab.tot * 100, 1));
+                   String(fa, 1) + "," + String(fb, 1) + "," + pctOrBlank(g_ab.cap) + "," +
+                   g_ab.enRx + "," + g_ab.enLost + "," + pctOrBlank(g_ab.enLoss) + "," +
+                   pctOrBlank(g_ab.tot));
   }
-  if (g_ab.tot < 0.05f) { beep(2400, 80); delay(90); beep(3000, 120); }
+  if (g_ab.tot >= 0 && g_ab.tot < 0.05f) { beep(2400, 80); delay(90); beep(3000, 120); }
   else beep(700, 300);
 }
 
@@ -1886,7 +1932,7 @@ static void abTick() {
   if (!g_ab.active) return;
   uint32_t el = millis() - g_ab.t0;
   bool b = g_ab.phase % 2;
-  if (!g_ab.measuring && el >= AB_SETTLE_MS) {
+  if (!g_ab.measuring && g_ab.acked && el >= AB_SETTLE_MS) {
     g_ab.measuring = true;
     if (b) { g_enowSeqReset = true; g_ab.pk0 = g_enowPk; g_ab.lost0 = g_enowLost; }
   }
@@ -1948,10 +1994,18 @@ static void drawLink() {
     canvas.setTextColor(TFT_LIGHTGREY);
     canvas.printf("A/B: %.1f q/s cabo x %.1f q/s ENOW", fa, fb);
     canvas.setCursor(3, 98);
-    canvas.printf("captura -%.1f%%  ESP-NOW -%.1f%%", g_ab.cap * 100, g_ab.enLoss * 100);
+    char c1[12], c2[12];
+    if (g_ab.cap < 0) strcpy(c1, "?"); else snprintf(c1, sizeof(c1), "-%.1f%%", g_ab.cap * 100);
+    if (g_ab.enLoss < 0) strcpy(c2, "?"); else snprintf(c2, sizeof(c2), "-%.1f%%", g_ab.enLoss * 100);
+    canvas.printf("captura %s  ESP-NOW %s", c1, c2);
     canvas.setCursor(3, 108);
-    canvas.setTextColor(g_ab.tot < 0.05f ? TFT_GREEN : TFT_ORANGE);
-    canvas.printf("perda total %.1f%% %s", g_ab.tot * 100, g_ab.tot < 0.05f ? "OK (meta <5%)" : "ACIMA DA META");
+    if (g_ab.tot < 0) {
+      canvas.setTextColor(TFT_ORANGE);
+      canvas.print("indeterminado: sonda nao confirmou");
+    } else {
+      canvas.setTextColor(g_ab.tot < 0.05f ? TFT_GREEN : TFT_ORANGE);
+      canvas.printf("perda total %.1f%% %s", g_ab.tot * 100, g_ab.tot < 0.05f ? "OK (meta <5%)" : "ACIMA DA META");
+    }
   } else {
     canvas.setTextColor(TFT_DARKGREY);
     canvas.print("Teste A/B: com o cabo ligado, ENTER.\nCompara cabo x ESP-NOW (48 s).");

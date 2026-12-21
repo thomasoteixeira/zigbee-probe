@@ -7,7 +7,10 @@
  *
  * Protocolo (linhas ASCII terminadas em "*XX\n", XX = XOR dos caracteres
  * antes do '*', em hex; campos separados por virgula):
- *   H,ver,ch,frames,drops,acks_1s,frames_1s,wch,air_us   heartbeat (1 Hz);
+ *   H,ver,ch,frames,drops,acks_1s,frames_1s,wch,air_us,up_s,undec,agg_over   heartbeat (1 Hz);
+ *     (v0.9.9: up_s = segundos ligado, conta heartbeats distintos; undec = quadros
+ *      com cabecalho MAC que nao decodificamos (versao 2, IE, seguranca MAC):
+ *      entram no airtime mas sem origem; agg_over = origens sem lugar no resumo)
  *                                    air_us = tempo de ar de todos os quadros
  *                                    ouvidos no ultimo segundo (inclui ACKs)
  *   N,estado,tx,txerr,rx,wch,intervalo,janela        status do ESP-NOW (1 Hz)
@@ -105,7 +108,7 @@
 #include "soc/soc.h"
 #include "soc/lp_aon_reg.h"
 
-#define FW_VER      "0.9.8"
+#define FW_VER      "0.9.9"
 #define LINK_UART   UART_NUM_1
 #define LINK_TX     16      /* XIAO D6 */
 #define LINK_RX     17      /* XIAO D7 */
@@ -126,7 +129,7 @@ typedef struct {
 
 static QueueHandle_t s_rxq;
 static volatile uint8_t  s_ch = DEFAULT_CH;
-static volatile uint32_t s_frames, s_drops, s_acks_win, s_frames_win;
+static volatile uint32_t s_frames, s_drops, s_acks_win, s_frames_win, s_undec;
 static volatile bool     s_ed_done;
 static volatile int8_t   s_ed_val;
 static volatile bool     s_busy;     /* durante survey/ED */
@@ -261,6 +264,7 @@ static void outf_enow(const char *fmt, ...)
 #define AGG_MAX 112
 typedef struct {
     uint16_t src, pan;
+    uint8_t  ch;                /* canal da captura (nao o canal na hora do envio) */
     uint16_t n;
     int32_t  rsum;
     int8_t   rmax;
@@ -275,32 +279,33 @@ static uint32_t s_agg_over;
 
 /* quadros de dados por origem NWK (quem gera o trafego, mesmo repetido por routers) */
 #define ORG_MAX 112
-typedef struct { uint16_t src, pan; uint16_t n; } org_t;
+typedef struct { uint16_t src, pan; uint8_t ch; uint16_t n; } org_t;
 static org_t s_org[ORG_MAX];
 static int s_norg;
 
-static void org_add(uint16_t src, uint16_t pan)
+static void org_add(uint8_t ch, uint16_t src, uint16_t pan)
 {
     if (!s_enow_on || src == 0xffff) return;
     for (int i = 0; i < s_norg; i++)
-        if (s_org[i].src == src && s_org[i].pan == pan) { if (s_org[i].n < 0xffff) s_org[i].n++; return; }
-    if (s_norg >= ORG_MAX) return;
-    s_org[s_norg++] = (org_t){src, pan, 1};
+        if (s_org[i].src == src && s_org[i].pan == pan && s_org[i].ch == ch) { if (s_org[i].n < 0xffff) s_org[i].n++; return; }
+    if (s_norg >= ORG_MAX) { s_agg_over++; return; }
+    s_org[s_norg++] = (org_t){src, pan, ch, 1};
 }
 
-static void agg_add(uint16_t src, uint16_t pan, int rssi, int lqi, uint8_t flag, uint64_t ieee, int len)
+static void agg_add(uint8_t ch, uint16_t src, uint16_t pan, int rssi, int lqi, uint8_t flag, uint64_t ieee, int len)
 {
     if (!s_enow_on) return;
     if (src == 0xffff || src == 0xfffe) return;
     agg_t *a = NULL;
     for (int i = 0; i < s_nagg; i++)
-        if (s_agg[i].src == src && s_agg[i].pan == pan) { a = &s_agg[i]; break; }
+        if (s_agg[i].src == src && s_agg[i].pan == pan && s_agg[i].ch == ch) { a = &s_agg[i]; break; }
     if (!a) {
         if (s_nagg >= AGG_MAX) { s_agg_over++; return; }
         a = &s_agg[s_nagg++];
         memset(a, 0, sizeof(*a));
         a->src = src;
         a->pan = pan;
+        a->ch = ch;
         a->rmax = -128;
     }
     if (a->n < 0xffff) a->n++;
@@ -316,12 +321,12 @@ static void agg_flush(void)
 {
     for (int i = 0; i < s_nagg; i++) {
         agg_t *a = &s_agg[i];
-        outf_enow("R,%u,%04x,%04x,%u,%d,%d,%u,%x,%" PRIx64 ",%" PRIu32, s_ch, a->src, a->pan, a->n,
+        outf_enow("R,%u,%04x,%04x,%u,%d,%d,%u,%x,%" PRIx64 ",%" PRIu32, a->ch, a->src, a->pan, a->n,
                   (int)(a->rsum / (int32_t)a->n), a->rmax, a->lqi, a->flags, a->ieee, a->bytes);
     }
     s_nagg = 0;
     for (int i = 0; i < s_norg; i++)
-        outf_enow("O,%u,%04x,%04x,%u", s_ch, s_org[i].src, s_org[i].pan, s_org[i].n);
+        outf_enow("O,%u,%04x,%04x,%u", s_org[i].ch, s_org[i].src, s_org[i].pan, s_org[i].n);
     s_norg = 0;
 }
 
@@ -404,6 +409,11 @@ static void process_frame(const rx_item_t *it)
     int i = 3;
 
     if (ftype == 2) { s_acks_win++; return; }   /* ACK: sem enderecos */
+    /* 802.15.4-2015 (versao 2), IE ou seguranca MAC: o layout dos enderecos muda.
+       Zigbee nao usa nada disso; conta como nao decodificado e nao atribui origem
+       (o airtime ja foi somado acima). */
+    if (((fcf >> 12) & 3) >= 2 || (fcf & (1 << 3)) || (fcf & (1 << 9))) { s_undec++; return; }
+    if (fcf & (1 << 8)) i = 2;                  /* sem numero de sequencia */
     if (s_scanning && ftype != 0) return;
 
     int dpan = -1, span = -1;
@@ -443,7 +453,7 @@ static void process_frame(const rx_item_t *it)
         outf_frame("B,%u,%d,%u,%04x,%04x,%d,%d,%d,%016" PRIx64 ",%u",
                    it->ch, it->rssi, it->lqi, pan & 0xffff, src & 0xffff,
                    (b2 >> 2) & 1, (b2 >> 3) & 0xf, (b2 >> 7) & 1, ext, it->len);
-        if (src >= 0) agg_add(src, pan & 0xffff, it->rssi, it->lqi, 1, 0, it->len);
+        if (src >= 0) agg_add(it->ch, src, pan & 0xffff, it->rssi, it->lqi, 1, 0, it->len);
         return;
     }
 
@@ -455,7 +465,7 @@ static void process_frame(const rx_item_t *it)
         } else {
             outf_frame("C,%u,%d,%u,%04x,%04x,%04x,%02x,%u",
                        it->ch, it->rssi, it->lqi, pan & 0xffff, src & 0xffff, dst & 0xffff, cmd, it->len);
-            if (src >= 0) agg_add(src, pan & 0xffff, it->rssi, it->lqi, 4, 0, it->len);
+            if (src >= 0) agg_add(it->ch, src, pan & 0xffff, it->rssi, it->lqi, 4, 0, it->len);
         }
         return;
     }
@@ -494,8 +504,8 @@ static void process_frame(const rx_item_t *it)
     outf_frame("D,%u,%d,%u,%04x,%04x,%04x,%04x,%04x,%d,%d,%016" PRIx64 ",%u",
                it->ch, it->rssi, it->lqi, pan & 0xffff, src & 0xffff, dst & 0xffff,
                nwksrc & 0xffff, nwkdst & 0xffff, radius, nft, ieee, it->len);
-    if (src >= 0) agg_add(src, pan & 0xffff, it->rssi, it->lqi, 2, nwksrc == src ? ieee : 0, it->len);
-    if (nwksrc >= 0 && nft == 0) org_add(nwksrc, pan & 0xffff);
+    if (src >= 0) agg_add(it->ch, src, pan & 0xffff, it->rssi, it->lqi, 2, nwksrc == src ? ieee : 0, it->len);
+    if (nwksrc >= 0 && nft == 0) org_add(it->ch, nwksrc, pan & 0xffff);
 }
 
 /* ---------------------------------------------------- acoes de radio */
@@ -940,8 +950,10 @@ static void handle_cmd(char *line)
     } else if (!strcmp(line, "ENOW OFF")) {
         enow_down(); outf("OK,ENOW OFF");
     } else if (!strcmp(line, "ENOW ON")) {
+        bool was = s_enow_on;
         enow_up();
         if (!s_enow_on) outf("ERR,ENOW ON");
+        else if (was) outf("OK,ENOW ON");      /* ja estava ligado: confirma mesmo assim */
     } else if (!strncmp(line, "ENOW WIN ", 9)) {
         char *e;
         long a = strtol(line + 9, &e, 10);
@@ -1034,8 +1046,10 @@ static void rx_task(void *arg)
         if (now - last_hb >= 1000000) {
             last_hb = now;
             agg_flush();
-            outf("H," FW_VER ",%u,%" PRIu32 ",%" PRIu32 ",%" PRIu32 ",%" PRIu32 ",%u,%" PRIu32,
-                 s_ch, s_frames, s_drops, s_acks_win, s_frames_win, s_wch, s_air_win);
+            outf("H," FW_VER ",%u,%" PRIu32 ",%" PRIu32 ",%" PRIu32 ",%" PRIu32 ",%u,%" PRIu32
+                 ",%" PRIu32 ",%" PRIu32 ",%" PRIu32,
+                 s_ch, s_frames, s_drops, s_acks_win, s_frames_win, s_wch, s_air_win,
+                 (uint32_t)(now / 1000000), s_undec, s_agg_over);
             s_air_win = 0;
             outf("N,%s,%" PRIu32 ",%" PRIu32 ",%" PRIu32 ",%u,%u,%u", s_enow_state,
                  s_enow_tx, s_enow_txerr, s_enow_rx, s_wch, s_win_int, s_win_len);

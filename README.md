@@ -148,7 +148,7 @@ Desde a v0.7.1 o C6 também aceita os comandos pelo **USB** (computador ou o Dia
 Toda linha termina em `*XX` (XOR dos caracteres antes do `*`, em hex). Linha com checksum errado é descartada e contada na tela LINK. Os comandos do Cardputer também vão com `*XX`.
 
 ```
-H,ver,ch,frames,drops,acks_1s,frames_1s,wch,air_us
+H,ver,ch,frames,drops,acks_1s,frames_1s,wch,air_us,up_s,undec,agg_over
 N,estado,tx,txerr,rx,wch,intervalo,janela
 D,ch,rssi,lqi,pan,macsrc,macdst,nwksrc,nwkdst,radius,nft,ieee,len   (só cabo)
 C,ch,rssi,lqi,pan,macsrc,macdst,cmd,len                              (só cabo)
