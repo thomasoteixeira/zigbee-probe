@@ -21,6 +21,14 @@
  *   6-7 proximo_salto_ate_o_coord (0xffff = sem rota) 8 custo_do_salto (0 = ?)
  *   9 ping_ok_% (255 = sem dados) 10-11 ping_ms 12-13 erros_nwk 14 nota
  *   15-18 uptime_s 19 tx_dBm 20 antena(1 = EXT) 21 routers_fortes(LQI>=150)
+ *   22-24 versao do firmware (v0.9)
+ *   v0.9.8 (29 bytes): 25 flags (bit0 nota pronta, bit1 proximo salto inferido
+ *   pelo vizinho coordenador, sem rota na tabela, bit2 tabela de vizinhos nao
+ *   lida agora: valores da leitura anterior) 26 pings tentados na janela
+ *   27-28 minutos desde a entrada na rede. Desde a v0.9.8: 3 = filhos end
+ *   device (antes: qualquer filho), 10-11 = 0xffff sem ping respondido,
+ *   o ping zera a cada entrada na rede. Nota pronta = 10 min na rede e
+ *   5+ pings tentados desde a entrada.
  * O converter externo do Z2M (z2m/zigrouter.mjs) abre isso em sensores.
  * Mgmt_Lqi e Mgmt_Rtg (networkmap com rotas) sao respondidos pela pilha.
  *
@@ -80,7 +88,7 @@
 #include "esp_zigbee_core.h"
 #include "ha/esp_zigbee_ha_standard.h"
 
-#define FW_VER      "0.9.7"
+#define FW_VER      "0.9.8"
 #define LINK_UART   UART_NUM_1
 #define LINK_TX     16      /* XIAO D6 */
 #define LINK_RX     17      /* XIAO D7 */
@@ -96,7 +104,7 @@
 #define MAX_NBR     48
 #define CL_TH       0xFC10  /* cluster proprio: telemetria do ZigRouter */
 #define ATTR_STATUS 0x0000  /* octet string com o pacote de estado (v1) */
-#define ST_LEN      25      /* v0.9: +3 bytes da versao do firmware (22-24) */
+#define ST_LEN      29      /* v0.9: versao (22-24); v0.9.8: flags, pings, minutos (25-28) */
 #define REPORT_S    60      /* report do estado ao coordenador */
 #define PING_S      30      /* ping (ZDO IEEE_addr_req) ao coordenador */
 #define PING_N      10      /* janela de pings para % e latencia */
@@ -124,6 +132,15 @@ static volatile bool s_ping_pending;
 static uint32_t s_ping_seq;
 static int64_t  s_ping_t0;
 static bool     s_ping_started;
+static int64_t  s_join_t;           /* entrada na rede (us); 0 = fora */
+
+/* nova entrada na rede: o ping e a idade da nota comecam do zero */
+static void net_joined(void)
+{
+    s_join_t = esp_timer_get_time();
+    s_ping_cnt = s_ping_idx = 0;
+    s_ping_pending = false;
+}
 
 static void ping_record(bool ok, uint32_t ms)
 {
@@ -246,6 +263,7 @@ void esp_zb_app_signal_handler(esp_zb_app_signal_t *sig)
             esp_zb_bdb_start_top_level_commissioning(ESP_ZB_BDB_MODE_NETWORK_STEERING);
         } else {
             s_state = 2;
+            net_joined();
             ping_start();
             outf("OK,ZB voltou para a rede ch %u pan %04x short %04x", esp_zb_get_current_channel(),
                  esp_zb_get_pan_id(), esp_zb_get_short_address());
@@ -255,6 +273,7 @@ void esp_zb_app_signal_handler(esp_zb_app_signal_t *sig)
         if (st == ESP_OK) {
             s_state = 2;
             apply_tx_power();
+            net_joined();
             ping_start();
             outf("OK,ZB entrou na rede ch %u pan %04x short %04x", esp_zb_get_current_channel(),
                  esp_zb_get_pan_id(), esp_zb_get_short_address());
@@ -268,6 +287,7 @@ void esp_zb_app_signal_handler(esp_zb_app_signal_t *sig)
         s_leaves++;
         s_ver_reported = false;
         s_state = 1;
+        s_join_t = 0;
         outf("OK,ZB saiu da rede, procurando de novo");
         esp_zb_scheduler_alarm((esp_zb_callback_t)steer_cb, ESP_ZB_BDB_MODE_NETWORK_STEERING, 3000);
         break;
@@ -434,7 +454,12 @@ static void telem_task(void *arg)
             }
         }
 
-        int n = nbr_read();
+        /* tabela de vizinhos; sem a trava da pilha fica a leitura anterior
+           (marcada), nunca "zero vizinhos" inventado */
+        static int n = 0;
+        bool stale = false;
+        int nr = nbr_read();
+        if (nr >= 0) n = nr; else stale = true;
         int routers = 0, kids = 0, best = 0, strong = 0, coord_lqi = 0;
         for (int i = 0; i < n; i++) {
             if (s_nbr[i].type <= 1) {
@@ -443,7 +468,7 @@ static void telem_task(void *arg)
                 if (s_nbr[i].lqi >= 150) strong++;
             }
             if (s_nbr[i].sa == 0x0000) coord_lqi = s_nbr[i].lqi;
-            if (s_nbr[i].rel == 1) kids++;
+            if (s_nbr[i].rel == 1 && s_nbr[i].type == 2) kids++;   /* filho end device */
         }
 
         /* proximo salto ate o coordenador e o custo desse link */
@@ -456,7 +481,8 @@ static void telem_task(void *arg)
             }
             esp_zb_lock_release();
         }
-        if (nh == 0xffff && coord_lqi) nh = 0x0000;   /* coordenador e vizinho: vai direto */
+        bool inferred = false;
+        if (nh == 0xffff && coord_lqi) { nh = 0x0000; inferred = true; }   /* coordenador vizinho: supoe direto */
         int cost = 0;
         for (int i = 0; i < n; i++) if (s_nbr[i].sa == nh) cost = s_nbr[i].cost;
 
@@ -499,6 +525,12 @@ static void telem_task(void *arg)
             q[12] = nl & 0xff; q[13] = nl >> 8; q[14] = sc;
             q[15] = up & 0xff; q[16] = (up >> 8) & 0xff; q[17] = (up >> 16) & 0xff; q[18] = up >> 24;
             q[20] = s_ant_ext; q[21] = strong;
+            if (!pok) { q[10] = 0xff; q[11] = 0xff; }      /* sem resposta: latencia desconhecida */
+            uint32_t in_s = s_join_t ? (uint32_t)((now - s_join_t) / 1000000) : 0;
+            uint32_t in_min = in_s / 60 > 65535 ? 65535 : in_s / 60;
+            q[25] = (in_s >= 600 && pn >= 5 ? 1 : 0) | (inferred ? 2 : 0) | (stale ? 4 : 0);
+            q[26] = pn;
+            q[27] = in_min & 0xff; q[28] = in_min >> 8;
             {   /* versao do firmware: o converter atualiza o softwareBuildID do Z2M */
                 unsigned vM = 0, vm = 0, vp = 0;
                 sscanf(FW_VER, "%u.%u.%u", &vM, &vm, &vp);

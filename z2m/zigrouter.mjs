@@ -11,11 +11,15 @@
 //   9 ping_ok_% (255 = sem dados)  10-11 ping_ms  12-13 erros_nwk  14 nota
 //   15-18 uptime_s  19 tx_dBm (int8)  20 antena (1 = externa)  21 routers_fortes
 //   22-24 versao do firmware (v0.9+; maior, menor, patch)
+//   v0.9.8 (29 bytes): 25 flags (bit0 nota pronta, bit1 proximo salto inferido,
+//   bit2 vizinhos da leitura anterior)  26 pings tentados  27-28 minutos na rede;
+//   3 = filhos end device; 10-11 = 0xffff sem ping respondido.
+// Tamanhos aceitos: 22, 25 e 29+. Outro tamanho = report ignorado.
 //
 // O Z2M so le o swBuildId do Basic na entrevista: com a versao no status o
 // converter atualiza o "Firmware build" sozinho depois de regravar o router.
-// candidate_score_ready: a nota so vale depois de 10 min ligado e com pings
-// (antes disso a tabela de vizinhos e o ping ainda estao se formando).
+// candidate_score_ready: com o router 0.9.8+ vem dele (10 min na rede desde a
+// ultima entrada e 5+ pings); antes, 10 min ligado e com pings.
 import {Zcl} from 'zigbee-herdsman';
 import * as m from 'zigbee-herdsman-converters/lib/modernExtend';
 import * as exposes from 'zigbee-herdsman-converters/lib/exposes';
@@ -30,7 +34,7 @@ const fzStatus = {
         const raw = msg.data.status;
         if (raw === undefined) return;
         const b = Buffer.from(raw);
-        if (b.length < 22 || b[0] !== 1) return;
+        if (b[0] !== 1 || !(b.length === 22 || b.length === 25 || b.length >= 29)) return;
         const hop = b.readUInt16LE(6);
         const out = {};
         if (b.length >= 25) {
@@ -42,7 +46,18 @@ const fzStatus = {
             }
         }
         const up = b.readUInt32LE(15);
-        out.candidate_score_ready = up >= 600 && b[9] !== 255;
+        const ms = b.readUInt16LE(10);
+        let noReply = b[9] === 255 || b[9] === 0;
+        if (b.length >= 29) {
+            out.candidate_score_ready = (b[25] & 1) === 1;
+            out.next_hop_inferred = (b[25] & 2) === 2;
+            out.neighbors_stale = (b[25] & 4) === 4;
+            out.ping_attempts = b[26];
+            out.minutes_in_network = b.readUInt16LE(27);
+            if (ms === 0xffff) noReply = true;
+        } else {
+            out.candidate_score_ready = up >= 600 && b[9] !== 255;
+        }
         return {
             ...out,
             neighbors: b[1],
@@ -54,7 +69,7 @@ const fzStatus = {
             next_hop_is_coordinator: hop === 0x0000,
             next_hop_cost: b[8] || null,
             ping_success: b[9] === 255 ? null : b[9],
-            ping_latency: b[9] === 255 ? null : b.readUInt16LE(10),
+            ping_latency: noReply ? null : ms,
             nwk_errors: b.readUInt16LE(12),
             candidate_score: b[14],
             uptime: b.readUInt32LE(15),
@@ -98,7 +113,7 @@ export default {
         e.numeric('candidate_score', ea.STATE).withValueMin(0).withValueMax(100)
             .withDescription('Nota do ponto (40 malha + 30 redundancia + 20 ping + 10 custo)'),
         e.binary('candidate_score_ready', ea.STATE, true, false)
-            .withDescription('Nota valida: 10 min ligado e com pings ao coordenador'),
+            .withDescription('Nota valida: 10 min na rede e 5+ pings desde a entrada (antes da 0.9.8: 10 min ligado)'),
         e.text('firmware', ea.STATE).withDescription('Versao do firmware do ZigRouter (v0.9+)'),
         e.numeric('best_lqi', ea.STATE).withDescription('Melhor LQI de router/coordenador vizinho'),
         e.numeric('coordinator_lqi', ea.STATE).withDescription('LQI do coordenador (0 = nao e vizinho)'),
@@ -113,6 +128,12 @@ export default {
         e.numeric('ping_latency', ea.STATE).withUnit('ms').withDescription('Latencia media do ping ao coordenador'),
         e.numeric('nwk_errors', ea.STATE).withDescription('Erros de rede vistos desde o boot (NLME status)'),
         e.numeric('uptime', ea.STATE).withUnit('s').withDescription('Tempo ligado'),
+        e.binary('next_hop_inferred', ea.STATE, true, false)
+            .withDescription('Proximo salto suposto (coordenador e vizinho, mas sem rota na tabela) (0.9.8+)'),
+        e.binary('neighbors_stale', ea.STATE, true, false)
+            .withDescription('Tabela de vizinhos nao lida agora: valores da leitura anterior (0.9.8+)'),
+        e.numeric('ping_attempts', ea.STATE).withDescription('Pings tentados na janela desde a entrada na rede (0.9.8+)'),
+        e.numeric('minutes_in_network', ea.STATE).withUnit('min').withDescription('Minutos desde a ultima entrada na rede (0.9.8+)'),
         e.numeric('tx_power', ea.STATE).withUnit('dBm'),
         e.text('antenna', ea.STATE),
     ],

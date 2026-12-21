@@ -3,15 +3,37 @@
 # Painel > Editar > Adicionar cartao > Manual > colar.
 type: vertical-stack
 cards:
-  - type: gauge
-    name: Nota do ponto
-    entity: sensor.zigrouter_sala_candidate_score
-    min: 0
-    max: 100
-    severity:
-      green: 75
-      yellow: 50
-      red: 0
+  # v0.9.8: a nota so aparece quando vale (10 min na rede e 5+ pings desde a
+  # entrada). Report parado ha mais de 5 min: aviso.
+  - type: conditional
+    conditions:
+      - condition: state
+        entity: binary_sensor.zigrouter_sala_candidate_score_ready
+        state: "on"
+    card:
+      type: gauge
+      name: Nota do ponto
+      entity: sensor.zigrouter_sala_candidate_score
+      min: 0
+      max: 100
+      severity:
+        green: 75
+        yellow: 50
+        red: 0
+  - type: conditional
+    conditions:
+      - condition: state
+        entity: binary_sensor.zigrouter_sala_candidate_score_ready
+        state_not: "on"
+    card:
+      type: markdown
+      content: >-
+        **Nota ainda nao vale**: {{ states('sensor.zigrouter_sala_minutes_in_network') }} min na rede,
+        {{ states('sensor.zigrouter_sala_ping_attempts') }} pings (precisa 10 min e 5 pings).
+  - type: markdown
+    content: >-
+      {% set t = states.sensor.zigrouter_sala_candidate_score.last_reported %}
+      {% if t and (now() - t).total_seconds() > 300 %}**Sem report ha {{ ((now() - t).total_seconds() / 60) | int }} min** (router fora da rede ou desligado).{% else %}Report em dia.{% endif %}
   - type: entities
     title: ZigRouter sala
     entities:
@@ -23,6 +45,8 @@ cards:
         name: LQI do coordenador
       - entity: sensor.zigrouter_sala_next_hop
         name: Proximo salto ate o coordenador
+      - entity: binary_sensor.zigrouter_sala_next_hop_inferred
+        name: Salto suposto (sem rota na tabela)
       - entity: sensor.zigrouter_sala_next_hop_cost
         name: Custo do salto (1 melhor, 7 pior)
       - entity: sensor.zigrouter_sala_ping_success
@@ -30,7 +54,9 @@ cards:
       - entity: sensor.zigrouter_sala_ping_latency
         name: Latencia do ping
       - entity: sensor.zigrouter_sala_children
-        name: Filhos
+        name: Filhos end device
+      - entity: sensor.zigrouter_sala_minutes_in_network
+        name: Minutos na rede (desde a ultima entrada)
       - entity: sensor.zigrouter_sala_nwk_errors
         name: Erros de rede desde o boot
       - entity: sensor.zigrouter_sala_temperature

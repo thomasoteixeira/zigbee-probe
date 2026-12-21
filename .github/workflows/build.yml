@@ -12,6 +12,7 @@ on:
       - "sd/**"
       - "VERSION"
       - "tools/relscan_test.cpp"
+      - "tools/zigrouter_converter_test.mjs"
       - ".github/workflows/build.yml"
   workflow_dispatch:
 
@@ -40,6 +41,13 @@ jobs:
         run: |
           g++ -std=c++11 -Wall -Wextra -Icardputer/include tools/relscan_test.cpp -o relscan_test
           ./relscan_test tools/fixtures/release-latest.json
+
+      - name: Teste do converter do Z2M (herdsman do Z2M de casa)
+        run: |
+          mkdir -p /tmp/z2mt && cd /tmp/z2mt && npm init -y >/dev/null
+          npm i -s zigbee-herdsman@11.3.0 zigbee-herdsman-converters@26.139.0
+          cp "$GITHUB_WORKSPACE/z2m/zigrouter.mjs" /tmp/z2mt/
+          node "$GITHUB_WORKSPACE/tools/zigrouter_converter_test.mjs" /tmp/z2mt
 
       - name: Instala PlatformIO
         run: pip install -U platformio esptool
