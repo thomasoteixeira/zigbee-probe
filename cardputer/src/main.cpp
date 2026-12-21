@@ -40,7 +40,7 @@
 #include "espflash.h"
 #include "ghupdate.h"
 
-#define APP_VER "0.9.6"
+#define APP_VER "0.9.7"
 
 // ---------------------------------------------------------------- config
 static uint8_t  g_channel = 25;
@@ -314,6 +314,7 @@ static void loadConfig() {
       if (c >= 11 && c <= 26) { g_channel = c; g_chAuto = false; }
     } else if (l.startsWith("pan=")) { g_pan = strtoul(l.substring(4).c_str(), nullptr, 16); g_panSet = true; }
     else if (l.startsWith("rotation=")) g_rotation = l.substring(9).toInt();
+    else if (l.startsWith("tls_insecure=")) ghupdate::insecure = l.substring(13).toInt() == 1;
   }
   f.close();
 }
@@ -2146,29 +2147,40 @@ static void downloadAll() {
     {ASSET_ROUTER, C6_ROUTER_FILE, "C6 ZigRouter"},
     {ASSET_CARD, "/firmwares/zigbee-field-v" + g_rel.version + ".bin", "Cardputer"},
   };
-  int ok = 0, n = 0;
+  // v0.9.7: conjunto inteiro ou nada. Falta arquivo ou hash = nem comeca;
+  // baixa tudo em .part e so troca os arquivos quando os tres conferem.
   String fails;
   for (auto &it : items) {
-    const ghupdate::Asset *a = ghupdate::findAsset(g_rel, it.asset);
-    if (!a) continue;
-    n++;
-    String want = ghupdate::sumFor(sumsTxt, it.asset);
-    if (!want.length()) { fails += String(it.title) + ": sem hash; "; continue; }
-    g_progTitle = it.title;
-    String e;
-    if (ghupdate::download(*a, it.path.c_str(), want, drawProgress, e)) {
+    if (!ghupdate::findAsset(g_rel, it.asset)) fails += String(it.title) + ": falta na release; ";
+    else if (!ghupdate::sumFor(sumsTxt, it.asset).length()) fails += String(it.title) + ": sem hash; ";
+  }
+  int ok = 0, n = sizeof(items) / sizeof(items[0]);
+  if (!fails.length()) {
+    for (auto &it : items) {
+      g_progTitle = it.title;
+      String e;
+      if (!ghupdate::download(*ghupdate::findAsset(g_rel, it.asset), it.path.c_str(),
+                              ghupdate::sumFor(sumsTxt, it.asset), drawProgress, e, false)) {
+        fails += String(it.title) + ": " + e + "; ";
+        break;
+      }
       ok++;
-      if (!strcmp(it.asset, ASSET_CARD)) g_cardFile = it.path;
-    } else {
-      fails += String(it.title) + ": " + e + "; ";
     }
   }
+  if (ok == n) {
+    for (auto &it : items)
+      if (!ghupdate::commitPart(it.path.c_str())) { fails += String("nao trocou ") + it.path + "; "; ok = 0; }
+    if (ok) g_cardFile = items[2].path;
+  } else {
+    for (auto &it : items) SD.remove(it.path + ".part");
+    ok = 0;
+  }
   wifiRelease();
-  if (ok == n && n) {
+  if (ok == n) {
     siMsg(g_cardFile.length() ? "baixado e conferido. ENTER reinicia p/ o Launcher" : "baixado e conferido", TFT_GREEN);
     beep(2400, 80);
   } else {
-    siMsg(String(ok) + "/" + n + " ok. " + fails, TFT_RED);
+    siMsg("nada trocado. " + fails, TFT_RED);
     beep(700, 300);
   }
 }

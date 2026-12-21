@@ -11,6 +11,7 @@ on:
       - "cardputer/**"
       - "sd/**"
       - "VERSION"
+      - "tools/relscan_test.cpp"
       - ".github/workflows/build.yml"
   workflow_dispatch:
 
@@ -34,6 +35,11 @@ jobs:
             ~/.platformio
             ~/.cache/pip
           key: pio-${{ runner.os }}-${{ hashFiles('**/platformio.ini') }}
+
+      - name: Teste de host (leitor do JSON da release)
+        run: |
+          g++ -std=c++11 -Wall -Wextra -Icardputer/include tools/relscan_test.cpp -o relscan_test
+          ./relscan_test tools/fixtures/release-latest.json
 
       - name: Instala PlatformIO
         run: pip install -U platformio esptool

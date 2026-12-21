@@ -1,8 +1,10 @@
-// Varredura em fluxo do JSON de /releases/latest (v0.9.2): le byte a byte e
-// guarda so tag_name e, de cada asset, name/size/browser_download_url. Nao
-// monta o JSON inteiro na memoria (o S3 sem PSRAM falhava com ~20 KB de
-// resposta + TLS e devolvia texto vazio -> "release sem tag").
-// Sem Arduino: testavel no PC.
+// Varredura em fluxo do JSON de /releases/latest: le byte a byte e guarda so
+// tag_name e, de cada asset, name/size/browser_download_url. Nao monta o JSON
+// inteiro na memoria (o S3 sem PSRAM falhava com ~20 KB de resposta + TLS).
+// v0.9.7: tokenizador de verdade (strings com escape, profundidade de
+// objetos/arrays, espacos em qualquer lugar, campos em qualquer ordem) e
+// 'complete' so quando o documento fecha: resposta cortada nao vale.
+// Sem Arduino: testavel no PC (tools/relscan_test.cpp).
 #pragma once
 #include <string.h>
 #include <stdint.h>
@@ -13,55 +15,93 @@ struct RelScan {
   void *ctx = nullptr;
   char tag[48] = {0};
   uint32_t bytes = 0;
+  uint16_t assets = 0;          // assets completos vistos (nome + url)
+  bool complete = false;        // o objeto raiz fechou
+  bool bad = false;             // JSON invalido (fecha sem abrir, lixo depois do fim)
 
   void feed(const uint8_t *p, size_t n) { for (size_t i = 0; i < n; i++) put((char)p[i]); }
 
  private:
-  enum { K_NONE, K_TAG, K_NAME, K_URL, K_SIZE };
-  char tail[28] = {0};          // ultimos caracteres fora de valor
-  int key = K_NONE;
-  bool esc = false;
-  char val[220];
-  size_t vn = 0;
-  char name[96] = {0};
-  uint32_t size = 0;
-  bool inAssets = false;
+  enum { MAXD = 16 };
+  bool inStr = false, esc = false, isKey = false, wantVal = false;
+  int depth = 0;
+  int assetsDepth = -1;         // profundidade de dentro do array "assets"
+  char key[32] = {0};
+  char sbuf[220];
+  size_t sn = 0;
+  bool numOn = false;
+  uint32_t num = 0;
+  // asset em montagem
+  char aName[96] = {0}, aUrl[220] = {0};
+  uint32_t aSize = 0;
+  char open_[MAXD];             // '{' ou '[' por nivel
 
-  bool ends(const char *k) {
-    size_t l = strlen(k);
-    return memcmp(tail + sizeof(tail) - 1 - l, k, l) == 0;
+  bool inAssetObj() const { return assetsDepth >= 0 && depth == assetsDepth + 1 && depth <= MAXD && open_[depth - 1] == '{'; }
+  void endNum() {
+    if (!numOn) return;
+    numOn = false;
+    if (inAssetObj() && !strcmp(key, "size")) aSize = num;
   }
-  void push(char c) {
-    memmove(tail, tail + 1, sizeof(tail) - 2);
-    tail[sizeof(tail) - 2] = c;
-    tail[sizeof(tail) - 1] = 0;
-  }
-  void done() {
-    val[vn] = 0;
-    if (key == K_TAG) { if (!tag[0]) { strncpy(tag, val, sizeof(tag) - 1); } }
-    else if (key == K_NAME) { strncpy(name, val, sizeof(name) - 1); name[sizeof(name) - 1] = 0; }
-    else if (key == K_SIZE) { size = (uint32_t)strtoul_(val); }
-    else if (key == K_URL) { if (inAssets && name[0] && onAsset) onAsset(ctx, name, size, val); name[0] = 0; size = 0; }
-    key = K_NONE; vn = 0; esc = false;
-  }
-  static unsigned long strtoul_(const char *s) { unsigned long v = 0; while (*s >= '0' && *s <= '9') v = v * 10 + (*s++ - '0'); return v; }
-  void put(char c) {
-    bytes++;
-    if (key == K_SIZE) {
-      if (c >= '0' && c <= '9') { if (vn < sizeof(val) - 1) val[vn++] = c; return; }
-      done();                    // cai para tratar c normalmente
-    } else if (key != K_NONE) {
-      if (esc) { esc = false; if (vn < sizeof(val) - 1) val[vn++] = c; return; }
-      if (c == '\\') { esc = true; return; }
-      if (c == '"') { done(); push('"'); return; }
-      if (vn < sizeof(val) - 1) val[vn++] = c;
+  void strDone() {
+    sbuf[sn] = 0;
+    if (isKey) {
+      strncpy(key, sbuf, sizeof(key) - 1);
+      key[sizeof(key) - 1] = 0;
       return;
     }
-    push(c);
-    if (ends("\"assets\":[")) inAssets = true;
-    else if (ends("\"tag_name\":\"")) key = K_TAG;
-    else if (inAssets && ends("\"name\":\"")) key = K_NAME;
-    else if (inAssets && ends("\"size\":")) key = K_SIZE;
-    else if (ends("\"browser_download_url\":\"")) key = K_URL;
+    if (depth == 1 && !strcmp(key, "tag_name") && !tag[0]) { strncpy(tag, sbuf, sizeof(tag) - 1); }
+    else if (inAssetObj()) {
+      if (!strcmp(key, "name")) { strncpy(aName, sbuf, sizeof(aName) - 1); aName[sizeof(aName) - 1] = 0; }
+      else if (!strcmp(key, "browser_download_url")) { strncpy(aUrl, sbuf, sizeof(aUrl) - 1); aUrl[sizeof(aUrl) - 1] = 0; }
+    }
+    wantVal = false;
+  }
+  void put(char c) {
+    bytes++;
+    if (inStr) {
+      if (esc) { esc = false; if (sn < sizeof(sbuf) - 1) sbuf[sn++] = c; return; }
+      if (c == '\\') { esc = true; return; }
+      if (c == '"') { inStr = false; strDone(); return; }
+      if (sn < sizeof(sbuf) - 1) sbuf[sn++] = c;
+      return;
+    }
+    if (c == ' ' || c == '\n' || c == '\r' || c == '\t') { endNum(); return; }
+    if (complete) { bad = true; return; }
+    if (c >= '0' && c <= '9' && wantVal) {
+      if (!numOn) { numOn = true; num = 0; }
+      num = num * 10 + (uint32_t)(c - '0');
+      return;
+    }
+    endNum();
+    switch (c) {
+      case '"':
+        inStr = true; sn = 0;
+        // dentro de objeto e sem ':' antes = chave; em array ou depois de ':' = valor
+        isKey = !wantVal && depth > 0 && depth <= MAXD && open_[depth - 1] == '{';
+        break;
+      case ':': wantVal = true; break;
+      case ',': wantVal = depth > 0 && depth <= MAXD && open_[depth - 1] == '['; break;
+      case '{': case '[':
+        if (c == '[' && depth == 1 && !strcmp(key, "assets")) assetsDepth = depth + 1;
+        if (depth < MAXD) open_[depth] = c;
+        depth++;
+        if (assetsDepth >= 0 && depth == assetsDepth + 1 && c == '{') { aName[0] = aUrl[0] = 0; aSize = 0; }
+        wantVal = (c == '[');
+        if (c == '{') key[0] = 0;
+        break;
+      case '}': case ']':
+        if (depth <= 0) { bad = true; break; }
+        if (c == '}' && inAssetObj() && aName[0] && aUrl[0]) {
+          assets++;
+          if (onAsset) onAsset(ctx, aName, aSize, aUrl);
+        }
+        if (c == ']' && depth == assetsDepth) assetsDepth = -2;   // fechou "assets"
+        depth--;
+        wantVal = false;
+        if (depth == 0) complete = true;
+        break;
+      default:   // true/false/null/sinal de numero: ignorados
+        break;
+    }
   }
 };

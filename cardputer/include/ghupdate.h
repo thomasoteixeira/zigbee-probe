@@ -2,9 +2,9 @@
 // baixa os binarios para o SD, conferindo o SHA-256 com o SHA256SUMS.txt
 // publicado na mesma release.
 //
-// TLS sem verificacao de certificado (setInsecure): o ESP32 nao tem as CAs da
-// GitHub embutidas neste build. A integridade vem do SHA-256 + verificacao da
-// imagem antes de gravar. Risco aceito para uso domestico.
+// v0.9.7: TLS com verificacao (raizes em gh_roots.h). Se a GitHub mudar de
+// cadeia e a verificacao falhar, "tls_insecure=1" no /zigbee/config.txt
+// volta ao modo antigo (sem verificar) ate sair uma versao nova.
 #pragma once
 #include <Arduino.h>
 #include <HTTPClient.h>
@@ -13,8 +13,22 @@
 #include <vector>
 #include "mbedtls/sha256.h"
 #include "relscan.h"
+#include "gh_roots.h"
 
 namespace ghupdate {
+
+static bool insecure = false;   // tls_insecure=1 no config.txt
+
+static void tls(WiFiClientSecure &cli) {
+  if (insecure) cli.setInsecure();
+  else cli.setCACert(GH_ROOTS);
+}
+
+// texto de erro de TLS/conexao (codigo negativo do HTTPClient)
+static String httpErr(int code) {
+  if (code < 0) return String(HTTPClient::errorToString(code)) + (insecure ? "" : " (certificado? tls_insecure=1 no config.txt)");
+  return String(code);
+}
 
 static const char *REPO = "thomasoteixeira/zigbee-probe";
 
@@ -47,14 +61,14 @@ static void addAsset(void *ctx, const char *name, uint32_t size, const char *url
 
 static bool fetchLatest(Release &r, String &err) {
   WiFiClientSecure cli;
-  cli.setInsecure();
+  tls(cli);
   HTTPClient http;
   String url = String("https://api.github.com/repos/") + REPO + "/releases/latest";
   if (!http.begin(cli, url)) { err = "nao abriu a URL"; return false; }
   http.addHeader("Accept", "application/vnd.github+json");
   http.setTimeout(15000);
   int code = http.GET();
-  if (code != 200) { err = "GitHub respondeu " + String(code); http.end(); return false; }
+  if (code != 200) { err = "GitHub respondeu " + httpErr(code); http.end(); return false; }
   r.assets.clear();
   ScanStream ss;
   ss.scan.onAsset = addAsset;
@@ -69,6 +83,7 @@ static bool fetchLatest(Release &r, String &err) {
   }
   int v = r.tag.lastIndexOf('v');
   r.version = v >= 0 ? r.tag.substring(v + 1) : r.tag;
+  if (!ss.scan.complete || ss.scan.bad) { err = "resposta cortada (" + String(ss.scan.bytes) + " B)"; return false; }
   if (r.assets.empty()) { err = "release sem arquivos (" + String(ss.scan.bytes) + " B)"; return false; }
   return true;
 }
@@ -76,13 +91,13 @@ static bool fetchLatest(Release &r, String &err) {
 // arquivo pequeno (SHA256SUMS.txt) para a memoria
 static bool fetchText(const String &url, String &out, String &err) {
   WiFiClientSecure cli;
-  cli.setInsecure();
+  tls(cli);
   HTTPClient http;
   if (!http.begin(cli, url)) { err = "nao abriu a URL"; return false; }
   http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
   http.setTimeout(15000);
   int code = http.GET();
-  if (code != 200) { err = "download respondeu " + String(code); http.end(); return false; }
+  if (code != 200) { err = "download respondeu " + httpErr(code); http.end(); return false; }
   out = http.getString();
   http.end();
   return true;
@@ -108,16 +123,18 @@ static String sumFor(const String &sums, const String &name) {
   return "";
 }
 
-// baixa para path+".part", confere tamanho e SHA-256 e so entao troca o arquivo
-static bool download(const Asset &a, const char *path, const String &wantSha, ProgressFn cb, String &err) {
+// baixa para path+".part" e confere tamanho e SHA-256. Com commit=false deixa o
+// .part pronto (o conjunto so e trocado quando todos conferem: commitPart).
+static bool download(const Asset &a, const char *path, const String &wantSha, ProgressFn cb, String &err,
+                     bool commit = true) {
   WiFiClientSecure cli;
-  cli.setInsecure();
+  tls(cli);
   HTTPClient http;
   if (!http.begin(cli, a.url)) { err = "nao abriu a URL"; return false; }
   http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
   http.setTimeout(20000);
   int code = http.GET();
-  if (code != 200) { err = "download respondeu " + String(code); http.end(); return false; }
+  if (code != 200) { err = "download respondeu " + httpErr(code); http.end(); return false; }
   int len = http.getSize();
   String part = String(path) + ".part";
   SD.remove(part);
@@ -158,9 +175,16 @@ static bool download(const Asset &a, const char *path, const String &wantSha, Pr
   char hex[65];
   for (int i = 0; i < 32; i++) sprintf(hex + 2 * i, "%02x", h[i]);
   if (wantSha.length() && wantSha != hex) { err = "SHA-256 nao confere"; SD.remove(part); return false; }
+  if (!commit) return true;
   SD.remove(path);
   if (!SD.rename(part, path)) { err = "nao renomeou " + part; return false; }
   return true;
+}
+
+static bool commitPart(const char *path) {
+  String part = String(path) + ".part";
+  SD.remove(path);
+  return SD.rename(part, path);
 }
 
 }  // namespace ghupdate

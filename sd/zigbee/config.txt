@@ -1,3 +1,4 @@
 pan=238b
 # channel=25   (sem esta linha o canal e detectado sozinho no boot pelo PAN acima)
 # rotation=0..3 (opcional; sem esta linha a rotacao e automatica)
+# tls_insecure=1 (so se o "u" der erro de certificado: baixa sem verificar a GitHub)
