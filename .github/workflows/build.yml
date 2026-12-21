@@ -11,6 +11,7 @@ on:
       - "cardputer/**"
       - "sd/**"
       - "VERSION"
+      - "core/**"
       - "tools/relscan_test.cpp"
       - "tools/zigrouter_converter_test.mjs"
       - ".github/workflows/build.yml"
@@ -41,6 +42,12 @@ jobs:
         run: |
           g++ -std=c++11 -Wall -Wextra -Icardputer/include tools/relscan_test.cpp -o relscan_test
           ./relscan_test tools/fixtures/release-latest.json
+
+      - name: Teste de host (core comum com o Dial)
+        run: |
+          cmake -S core -B /tmp/corebuild >/dev/null
+          cmake --build /tmp/corebuild
+          (cd /tmp/corebuild && ctest --output-on-failure)
 
       - name: Teste do converter do Z2M (herdsman do Z2M de casa)
         run: |

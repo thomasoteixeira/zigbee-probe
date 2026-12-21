@@ -1,0 +1,6 @@
+{
+  "name": "zp_core",
+  "version": "1.0.0",
+  "description": "ZProbe core shared by the Cardputer app and the DialOS ZProbe",
+  "build": { "srcDir": "src", "includeDir": "include" }
+}
