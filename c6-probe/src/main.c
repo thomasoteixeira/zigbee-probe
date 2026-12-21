@@ -62,6 +62,12 @@
  *   'C' seq8 texto           comando do Cardputer
  *   'A' seq8                 confirmacao do comando (o Cardputer reenvia ate chegar)
  *   'F' op off32 dados       gravacao do slot do router sem cabo (v0.9.1, ver fw_task)
+ *   'Y' seq8                 ocupada: o comando veio de outro controlador (v0.9.6)
+ * Dono (v0.9.6): a sonda obedece a um controlador por vez (MAC de origem).
+ * O primeiro 'C'/'F' vira dono; ele perde a vez depois de 12 s sem mandar
+ * nada (o KA de 3 s segura). Comando de outro MAC recebe 'Y' (e 'F' recebe
+ * status 5) e nao e executado. As linhas 'L' continuam em broadcast: quem
+ * escuta filtra pelo MAC da sonda.
  *
  * LED (amarelo, GPIO15), em ordem de prioridade:
  *   3 piscadas rapidas            ligou
@@ -99,7 +105,7 @@
 #include "soc/soc.h"
 #include "soc/lp_aon_reg.h"
 
-#define FW_VER      "0.9.5"
+#define FW_VER      "0.9.6"
 #define LINK_UART   UART_NUM_1
 #define LINK_TX     16      /* XIAO D6 */
 #define LINK_RX     17      /* XIAO D7 */
@@ -156,6 +162,23 @@ static const char *s_enow_state = "init";
 typedef struct { uint8_t seq; bool dup; char txt[48]; } enow_cmd_t;
 static QueueHandle_t s_cmdq;     /* comandos que chegaram por ESP-NOW */
 static int s_last_cmd_seq = -1;
+static uint8_t s_owner[6];       /* controlador dono (MAC); valido se s_owner_t > 0 */
+static volatile int64_t s_owner_t;
+#define OWNER_US 12000000LL
+
+/* true se o MAC pode mandar; vira dono se nao ha dono vivo. Callback do Wi-Fi. */
+static bool owner_ok(const uint8_t *mac)
+{
+    int64_t now = esp_timer_get_time();
+    bool alive = s_owner_t > 0 && (now - s_owner_t < OWNER_US || s_fw_busy);
+    if (alive && memcmp(mac, s_owner, 6)) return false;
+    if (!alive || memcmp(mac, s_owner, 6)) {
+        memcpy(s_owner, mac, 6);
+        s_last_cmd_seq = -1;     /* sequencia e do dono novo */
+    }
+    s_owner_t = now;
+    return true;
+}
 
 static void enow_flush_locked(void)
 {
@@ -183,9 +206,9 @@ static void enow_push(const char *s, int n)
     xSemaphoreGive(s_enow_mx);
 }
 
-static void enow_send_ack(uint8_t seq)
+static void enow_send_ack(uint8_t seq, char t)
 {
-    uint8_t b[5] = {'Z', 'F', '2', 'A', seq};
+    uint8_t b[5] = {'Z', 'F', '2', (uint8_t)t, seq};
     xSemaphoreTake(s_enow_mx, portMAX_DELAY);
     if (s_enow_on) esp_now_send(ENOW_BCAST, b, sizeof(b));
     xSemaphoreGive(s_enow_mx);
@@ -575,11 +598,12 @@ static void set_antenna(bool external)
      X: cancela
    Resposta: "ZF2" 'F' 'a' op status off32 (off = proximo byte esperado)
    status 0 ok, 1 sem gravacao aberta, 2 sem particao/grande demais,
-   3 erro de escrita, 4 imagem invalida. A sonda nunca regrava o proprio
+   3 erro de escrita, 4 imagem invalida, 5 ocupada (outro controlador). A sonda nunca regrava o proprio
    slot (ota_0): o router (ota_1) e o unico alvo. */
 #define FW_CHUNK 240
 typedef struct { uint8_t op; uint32_t off; uint16_t n; uint8_t d[FW_CHUNK]; } fw_pkt_t;
 static QueueHandle_t s_fwq;
+static volatile int64_t s_fw_last;   /* ultimo pacote F do dono (prazo da gravacao) */
 
 static void enow_win_awake(void)
 {
@@ -609,15 +633,16 @@ static void fw_task(void *arg)
     for (;;) {
         if (xQueueReceive(s_fwq, &p, pdMS_TO_TICKS(1000)) != pdTRUE) {
             /* 20 s sem pacote no meio da gravacao: cancela */
-            if (open && esp_timer_get_time() - s_last_enow_cmd > 20000000) {
+            if (open && esp_timer_get_time() - s_fw_last > 20000000) {
                 esp_ota_abort(h); open = false; s_fw_busy = false; enow_apply_win();
                 outf("ERR,FW tempo esgotado, cancelado");
             }
             continue;
         }
         if (p.op == 'B') {
-            if (open && p.off == size && next == 0) { fw_ack('B', 0, 0); continue; }   /* reenvio */
-            if (open) { esp_ota_abort(h); open = false; }
+            /* reenvio do B (mesmo tamanho): nao apaga de novo; o D diz onde parou */
+            if (open && p.off == size) { fw_ack('B', 0, 0); continue; }
+            if (open) { esp_ota_abort(h); open = false; s_fw_busy = false; enow_apply_win(); }
             last_end = -1;
             part = esp_partition_find_first(ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_OTA_1, NULL);
             if (!part || p.off == 0 || p.off > part->size) { fw_ack('B', 2, 0); continue; }
@@ -665,27 +690,35 @@ static void fw_task(void *arg)
 static void enow_recv(const esp_now_recv_info_t *info, const uint8_t *data, int len)
 {
     s_enow_rx++;
-    if (len >= 9 && !memcmp(data, ENOW_MAGIC, 3) && data[3] == 'F' && s_fwq) {
+    if (len >= 9 && !memcmp(data, ENOW_MAGIC, 3) && data[3] == 'F' && data[4] != 'a' && s_fwq) {
         static fw_pkt_t p;                   /* callback do Wi-Fi: uma tarefa so */
+        if (!owner_ok(info->src_addr)) {     /* 5 = ocupada; a resposta sai pela cmd_task */
+            enow_cmd_t y = {.seq = data[4], .dup = true, .txt = "YF"};
+            xQueueSend(s_cmdq, &y, 0);
+            return;
+        }
         p.op = data[4];
         p.off = data[5] | (data[6] << 8) | (data[7] << 16) | ((uint32_t)data[8] << 24);
         p.n = len - 9 > FW_CHUNK ? FW_CHUNK : len - 9;
         memcpy(p.d, data + 9, p.n);
-        s_last_enow_cmd = esp_timer_get_time();
-        xQueueSend(s_fwq, &p, 0);
+        s_last_enow_cmd = s_fw_last = esp_timer_get_time();
+        xQueueSend(s_fwq, &p, 0);            /* fila cheia: o Cardputer reenvia */
         return;
     }
     if (len < 6 || memcmp(data, ENOW_MAGIC, 3) != 0 || data[3] != 'C') return;
     enow_cmd_t c;
     c.seq = data[4];
+    if (!owner_ok(info->src_addr)) { c.dup = true; c.txt[0] = 'Y'; c.txt[1] = 0; xQueueSend(s_cmdq, &c, 0); return; }
     c.dup = (c.seq == s_last_cmd_seq);       /* reenvio: so confirma de novo */
-    s_last_cmd_seq = c.seq;
     int n = len - 5;
     if (n > (int)sizeof(c.txt) - 1) n = sizeof(c.txt) - 1;
     memcpy(c.txt, data + 5, n);
     c.txt[n] = 0;
-    s_last_enow_cmd = esp_timer_get_time();
-    xQueueSend(s_cmdq, &c, 0);
+    /* so marca a sequencia se entrou na fila: fila cheia = sem 'A', o dono reenvia */
+    if (xQueueSend(s_cmdq, &c, 0) == pdTRUE) {
+        s_last_cmd_seq = c.seq;
+        s_last_enow_cmd = esp_timer_get_time();
+    }
 }
 
 static void enow_apply_win(void)
@@ -925,6 +958,8 @@ static void handle_cmd(char *line)
         enow_set_channel(ch);
     } else if (!strncmp(line, "LED ", 4)) {
         s_led_en = line[4] == '1'; outf("OK,LED %d", s_led_en);
+    } else if (s_fw_busy && (!strcmp(line, "DL") || !strncmp(line, "APP ", 4))) {
+        outf("ERR,FW gravando o router; espere ou cancele");
     } else if (!strcmp(line, "DL")) {
         enter_download();
     } else if (!strcmp(line, "APP")) {
@@ -973,7 +1008,9 @@ static void cmd_task(void *arg)
     uint8_t b[64];
     for (;;) {
         if (xQueueReceive(s_cmdq, &qc, 0) == pdTRUE) {
-            enow_send_ack(qc.seq);           /* confirma antes de executar (survey demora) */
+            if (qc.dup && !strcmp(qc.txt, "Y")) { enow_send_ack(qc.seq, 'Y'); continue; }
+            if (qc.dup && !strcmp(qc.txt, "YF")) { fw_ack(qc.seq, 5, 0); continue; }
+            enow_send_ack(qc.seq, 'A');      /* confirma antes de executar (survey demora) */
             if (!qc.dup) handle_cmd(qc.txt);
         }
         int n = uart_read_bytes(LINK_UART, b, sizeof(b), pdMS_TO_TICKS(10));

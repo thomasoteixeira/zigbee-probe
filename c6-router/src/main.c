@@ -80,7 +80,7 @@
 #include "esp_zigbee_core.h"
 #include "ha/esp_zigbee_ha_standard.h"
 
-#define FW_VER      "0.9.5"
+#define FW_VER      "0.9.6"
 #define LINK_UART   UART_NUM_1
 #define LINK_TX     16      /* XIAO D6 */
 #define LINK_RX     17      /* XIAO D7 */
@@ -301,7 +301,9 @@ static void zb_task(void *arg)
     /* Basic: strings ZCL comecam pelo tamanho */
     static char manuf[] = "\x02" "TH";
     static char model[] = "\x0c" "ZigRouter-C6";
-    static char swb[] = "\x05" FW_VER;
+    static char swb[sizeof(FW_VER) + 1];   /* tamanho calculado: 0.10.0 tem 6 */
+    swb[0] = (char)(sizeof(FW_VER) - 1);
+    memcpy(swb + 1, FW_VER, sizeof(FW_VER));
     esp_zb_basic_cluster_cfg_t bcfg = {
         .zcl_version = ESP_ZB_ZCL_BASIC_ZCL_VERSION_DEFAULT_VALUE,
         .power_source = ESP_ZB_ZCL_BASIC_POWER_SOURCE_MAINS_SINGLE_PHASE,

@@ -40,7 +40,7 @@
 #include "espflash.h"
 #include "ghupdate.h"
 
-#define APP_VER "0.9.5"
+#define APP_VER "0.9.6"
 
 // ---------------------------------------------------------------- config
 static uint8_t  g_channel = 25;
@@ -89,6 +89,9 @@ static volatile bool g_enowSeqReset = true;
 static volatile int g_ackSeq = -1;
 static uint8_t g_c6mac[6];
 static volatile bool g_c6macOk = false;
+static volatile uint32_t g_c6macRx = 0;      // ultimo pacote da sonda travada (ms)
+static volatile uint32_t g_c6Switch = 0;     // trocou de sonda (avisa na tela)
+static volatile int g_ackBusy = -1;          // 'Y': sonda ocupada por outro controlador
 static uint32_t g_lastHb = 0;
 static String g_probeVer = "?";
 static String g_c6App = "?";                // resposta do comando APP (sonda/router)
@@ -463,7 +466,16 @@ static void beep(int f = 2000, int ms = 60) { M5Cardputer.Speaker.tone(f, ms); }
 static void enowRecv(const esp_now_recv_info_t *info, const uint8_t *data, int len) {
   g_enowAny++;
   if (len < 5 || memcmp(data, ENOW_MAGIC, 3) != 0) return;
-  if (data[3] == 'A') { g_ackSeq = data[4]; return; }
+  // v0.9.6: fica com uma sonda (MAC). Outra so entra se a nossa sumiu ha 20 s.
+  if (g_c6macOk && memcmp(info->src_addr, g_c6mac, 6)) {
+    if (data[3] != 'L' || millis() - g_c6macRx < 20000) return;
+    memcpy(g_c6mac, info->src_addr, 6);
+    g_enowSeqReset = true;
+    g_c6Switch++;
+  }
+  if (g_c6macOk) g_c6macRx = millis();
+  if (data[3] == 'A') { if (g_c6macOk) g_ackSeq = data[4]; return; }
+  if (data[3] == 'Y') { if (g_c6macOk) g_ackBusy = data[4]; return; }
   if (data[3] == 'F') {
     if (len >= 11 && data[4] == 'a') {
       g_fwAckOp = data[5];
@@ -474,7 +486,7 @@ static void enowRecv(const esp_now_recv_info_t *info, const uint8_t *data, int l
     return;
   }
   if (data[3] != 'L' || len < 7) return;
-  if (!g_c6macOk) { memcpy(g_c6mac, info->src_addr, 6); g_c6macOk = true; }
+  if (!g_c6macOk) { memcpy(g_c6mac, info->src_addr, 6); g_c6macOk = true; g_c6macRx = millis(); }
   uint16_t seq = data[4] | (data[5] << 8);
   if (g_enowSeqReset) g_enowSeqReset = false;
   else {
@@ -548,14 +560,19 @@ static void enowSendCur() {
 
 static void onCmdDone(bool ok) {
   if (g_cmdCur.startsWith("WCH")) g_wchDone = true;
-  if (!ok && g_cmdCur != "KA") setStatus("C6 nao confirmou: " + g_cmdCur);
+  if (g_ackBusy == g_cmdSeq) setStatus("sonda ocupada por outro controlador", 4000);
+  else if (!ok && g_cmdCur != "KA") setStatus("C6 nao confirmou: " + g_cmdCur);
 }
 
 static void enowCmdTick() {
   if (!g_enowOn) return;
   uint32_t now = millis();
   if (g_cmdBusy) {
-    if (g_ackSeq == g_cmdSeq) {
+    if (g_ackBusy == g_cmdSeq) {   // outro controlador e o dono: desiste ja
+      g_cmdBusy = false;
+      g_cmdFail++;
+      onCmdDone(false);
+    } else if (g_ackSeq == g_cmdSeq) {
       g_cmdBusy = false;
       g_cmdOk++;
       g_cmdRtt = now - g_cmdT0;
@@ -573,6 +590,7 @@ static void enowCmdTick() {
     g_cmdCur = g_cmdQ.front();
     g_cmdQ.erase(g_cmdQ.begin());
     g_cmdSeq++;
+    g_ackBusy = -1;
     enowSendCur();
     g_cmdT0 = g_cmdTx = now;
     g_cmdBusy = true;
@@ -1712,6 +1730,13 @@ static bool hbSince(uint32_t t) { return (int32_t)(g_lastHb - t) > 0; }
 static void enowLinkTick() {
   if (g_transport != T_ENOW) return;
   uint32_t now = millis();
+  static uint32_t sw = 0;
+  if (g_c6Switch != sw) {
+    sw = g_c6Switch;
+    char m[48];
+    snprintf(m, sizeof(m), "outra sonda: %02X:%02X:%02X", g_c6mac[3], g_c6mac[4], g_c6mac[5]);
+    setStatus(m, 5000);
+  }
   int target = wifiChForZigbee(g_channel);
   switch (g_enState) {
     case EN_OK:
@@ -2203,7 +2228,8 @@ static bool flashRouterEnow(File &f) {
   uint32_t t0 = millis();
   drawProgress("a sonda apaga o slot do router", 0, 1);
   bool ok = fwXfer('B', size, nullptr, 0, 150, 45000);
-  if (!ok) err = "C6 nao respondeu (sonda precisa ser 0.9.1+)";
+  if (!ok) err = "C6 nao respondeu (sonda precisa ser 0.9.6+)";
+  else if (g_fwAckSt == 5) { ok = false; err = "sonda ocupada por outro controlador"; }
   else if (g_fwAckSt) { ok = false; err = "C6 sem slot do router (grave o C6 completo)"; }
   static uint8_t buf[240];
   uint32_t off = 0, k = 0;
@@ -2213,6 +2239,7 @@ static bool flashRouterEnow(File &f) {
     int n = f.read(buf, std::min<uint32_t>(sizeof(buf), size - off));
     if (n <= 0) { ok = false; err = "erro lendo o SD"; break; }
     if (!fwXfer('D', off, buf, n, 40, 4000)) { ok = false; err = "C6 parou de responder em " + String(off); break; }
+    if (g_fwAckSt == 5) { ok = false; err = "sonda ocupada por outro controlador"; break; }
     if (g_fwAckSt) { ok = false; err = "C6: erro gravando (" + String(g_fwAckSt) + ")"; break; }
     uint32_t nx = g_fwAckOff;
     if (nx == off || nx > size) {
@@ -2347,9 +2374,9 @@ static void drawSist() {
     if (g_c6Kind == 't' && g_transport == T_ENOW) {
       int vM = 0, vm = 0, vp = 0;
       sscanf(g_probeVer.c_str(), "%d.%d.%d", &vM, &vm, &vp);
-      if (vM * 10000 + vm * 100 + vp < 901) {   // sonda sem gravacao pelo ar
+      if (vM * 10000 + vm * 100 + vp < 906) {   // sonda sem gravacao pelo ar com dono (0.9.6)
         canvas.setTextColor(TFT_RED);
-        canvas.printf("A sonda no C6 e v%s: ela nao\nrecebe o router pelo ar (so 0.9.1+).\n\n", g_probeVer.c_str());
+        canvas.printf("A sonda no C6 e v%s: ela nao\nrecebe o router pelo ar (so 0.9.6+).\n\n", g_probeVer.c_str());
         canvas.setTextColor(TFT_WHITE);
         canvas.print("Grave a SONDA nova 1 vez: Chrome\n(C6-zigrouter-completo-0x0.bin)\nou cabo D6/D7 + tecla c.");
         drawFooter("DEL volta");
@@ -2358,7 +2385,7 @@ static void drawSist() {
       canvas.print("Sem cabo, pelo ESP-NOW: a sonda grava\no slot do router e confere (~1 min).\n");
       canvas.print("A sonda continua no C6; depois\n'a' liga o router.\n");
       canvas.setTextColor(TFT_DARKGREY);
-      canvas.print("\nPrecisa da sonda 0.9.1+ no C6.");
+      canvas.printf("\nSonda %02X:%02X:%02X v%s", g_c6mac[3], g_c6mac[4], g_c6mac[5], g_probeVer.c_str());
       drawFooter("ENTER grava  DEL volta");
       return;
     }
@@ -2419,7 +2446,7 @@ static void sistKeys(Keyboard_Class::KeysState &ks) {
     if (ks.enter) {
       int vM = 0, vm = 0, vp = 0;
       sscanf(g_probeVer.c_str(), "%d.%d.%d", &vM, &vm, &vp);
-      if (g_c6Kind == 't' && g_transport == T_ENOW && vM * 10000 + vm * 100 + vp < 901) return;
+      if (g_c6Kind == 't' && g_transport == T_ENOW && vM * 10000 + vm * 100 + vp < 906) return;
       flashC6(g_c6Kind);
     }
     return;

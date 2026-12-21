@@ -73,7 +73,7 @@ Se o C6 ainda não tem firmware (ou está desligado), aperte qualquer tecla na t
   - Cardputer → `/firmwares/zigbee-field-v<versão>.bin`. ENTER reinicia; instale esse arquivo pelo Launcher.
   - C6 → `/zigbee/c6/zigprobe-completo-0x0.bin` e `/zigbee/c6/zigrouter-0x1A0000.bin`.
 - `c` grava a sonda no C6 **pelo cabo** (D6/D7/GND; leva ~40 s). Se o C6 já roda v0.5 e responde, ele entra sozinho no modo de gravação (comando `DL`). Na 1ª vez, ou se não responder: segure BOOT no C6, aperte e solte RESET, solte BOOT, e então ENTER. DEL cancela a procura.
-- `t` grava o **ZigRouter** no slot do router. **Sem cabo (v0.9.1):** com o C6 rodando a sonda ligado pelo ESP-NOW, a própria sonda recebe o arquivo e grava o slot do router, conferindo o SHA-256 (~1 min); depois `a` liga o router. Precisa da sonda 0.9.1+ no C6 (a 1ª vez, grave a sonda pelo cabo ou pelo Chrome). Com cabo, continua pela ROM.
+- `t` grava o **ZigRouter** no slot do router. **Sem cabo (v0.9.1):** com o C6 rodando a sonda ligado pelo ESP-NOW, a própria sonda recebe o arquivo e grava o slot do router, conferindo o SHA-256 (~1 min); depois `a` liga o router. Precisa da sonda 0.9.6+ no C6 (a 1ª vez, grave a sonda pelo cabo ou pelo Chrome). Com cabo, continua pela ROM.
 - `a` troca o app do C6: sonda ↔ router (comando `APP ROUTER` / `APP PROBE`; o C6 reinicia no outro app).
 
 O C6 agora tem dois apps: sonda em `ota_0` (0x20000) e router em `ota_1` (0x1A0000). Gravar a imagem completa em 0x0 volta sempre para a sonda.
@@ -162,4 +162,4 @@ S,begin|end|scan_begin|scan_end
 ```
 Comandos: `CH n`, `SURVEY`, `SCAN`, `ED [n]`, `BEACON`, `ANT INT|EXT`, `ECHO 0|1`, `ENOW ON|OFF`, `ENOW WIN i j`, `WCH n`, `LED 0|1`, `KA`, `PING`.
 
-Pacotes ESP-NOW `ZF2`: `L`+seq16+linhas (C6→Cardputer), `C`+seq8+comando, `A`+seq8 (confirmação).
+Pacotes ESP-NOW `ZF2`: `L`+seq16+linhas (C6→Cardputer), `C`+seq8+comando, `A`+seq8 (confirmação). Desde a v0.9.6 a sonda obedece a um controlador por vez (Cardputer **ou** Dial): o outro recebe `Y`+seq8 ("ocupada"); o dono perde a vez com 12 s sem KA. Cardputer e Dial ficam com a sonda que ouviram primeiro.
