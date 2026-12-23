@@ -10,3 +10,5 @@ CONFIG_PARTITION_TABLE_CUSTOM=y
 CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
 # ESP-NOW com janela de escuta (o Wi-Fi dorme fora dela, sem estar associado)
 CONFIG_ESP_WIFI_STA_DISCONNECTED_PM_ENABLE=y
+# v0.10: rollback (OTA do router pelo Zigbee volta sozinho se nao entrar na rede)
+CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y

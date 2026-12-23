@@ -59,6 +59,16 @@
  * Botao BOOT 1 toque: troca a antena INT <-> EXT e grava (v0.9.4); o LED pisca
  * 1x = INT (ceramica, padrao), 2x = EXT (U.FL).
  *
+ * OTA pelo Zigbee (v0.10): cluster OTA Upgrade (cliente) no endpoint 1,
+ * fabricante 0x131B (Espressif), tipo de imagem 0xC610, versao do arquivo =
+ * FW_VER em 0x00MMmmpp (0.10.0 = 0x000A00). O Z2M (aba OTA) manda o arquivo
+ * ZigRouter-x.y.z.ota da release; o router grava o outro slot (se ali estava
+ * a sonda, ela sai: o router instalado fica sozinho, A/B) e reinicia. Volta
+ * sozinho para a versao anterior se reiniciar antes do coordenador responder
+ * a um ping (rollback do bootloader; NVS zr/otav marca que veio de um OTA).
+ * O rollback so existe com o bootloader da v0.10+ (imagem final/completa
+ * gravada pelo cabo/Chrome); com bootloader antigo o OTA grava sem rollback.
+ *
  * LED (amarelo, GPIO15, aceso em LOW):
  *   3 piscadas rapidas            ligou
  *   pisca 2x por segundo          procurando rede (de "Permit join" no Z2M)
@@ -87,8 +97,9 @@
 #include "soc/lp_aon_reg.h"
 #include "esp_zigbee_core.h"
 #include "ha/esp_zigbee_ha_standard.h"
+#include "zcl/esp_zigbee_zcl_ota.h"
 
-#define FW_VER      "0.9.11"
+#define FW_VER      "0.10.0"
 #define LINK_UART   UART_NUM_1
 #define LINK_TX     16      /* XIAO D6 */
 #define LINK_RX     17      /* XIAO D7 */
@@ -108,6 +119,9 @@
 #define REPORT_S    60      /* report do estado ao coordenador */
 #define PING_S      30      /* ping (ZDO IEEE_addr_req) ao coordenador */
 #define PING_N      10      /* janela de pings para % e latencia */
+#define OTA_MANUF   0x131B  /* Espressif */
+#define OTA_IMG     0xC610  /* ZigRouter-C6 (o CI gera o .ota com o mesmo valor) */
+#define OTA_HW      1
 
 static const char *TAG = "zigrouter";
 
@@ -134,6 +148,44 @@ static int64_t  s_ping_t0;
 static bool     s_ping_started;
 static int64_t  s_join_t;           /* entrada na rede (us); 0 = fora */
 
+/* OTA (v0.10) */
+static const esp_partition_t *s_ota_part;
+static esp_ota_handle_t s_ota_h;
+static bool     s_ota_open, s_ota_tag;
+static uint32_t s_ota_off, s_ota_total, s_ota_want;   /* want = sub-elemento inteiro */
+static int      s_ota_pct = -1;
+static bool     s_ota_verify;       /* veio de um OTA e o coordenador ainda nao respondeu */
+
+static uint32_t ota_file_ver(void)
+{
+    unsigned a = 0, b = 0, c = 0;
+    sscanf(FW_VER, "%u.%u.%u", &a, &b, &c);
+    return (a << 16) | (b << 8) | c;
+}
+
+static void ota_flag(uint8_t v)
+{
+    nvs_handle_t h;
+    if (nvs_open("zr", NVS_READWRITE, &h) == ESP_OK) {
+        nvs_set_u8(h, "otav", v);
+        nvs_commit(h);
+        nvs_close(h);
+    }
+}
+
+static void outf(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+
+/* depois de um OTA: o 1o ping respondido pelo coordenador confirma a versao
+   nova (cancela o rollback) */
+static void ota_confirm(void)
+{
+    if (!s_ota_verify) return;
+    s_ota_verify = false;
+    esp_ota_mark_app_valid_cancel_rollback();
+    ota_flag(0);
+    outf("OK,OTA versao " FW_VER " confirmada (coordenador respondeu)");
+}
+
 /* nova entrada na rede: o ping e a idade da nota comecam do zero */
 static void net_joined(void)
 {
@@ -154,6 +206,7 @@ static void ping_cb(esp_zb_zdp_status_t st, esp_zb_zdo_ieee_addr_rsp_t *resp, vo
 {
     if ((uint32_t)(uintptr_t)ctx != s_ping_seq || !s_ping_pending) return;   /* resposta atrasada */
     s_ping_pending = false;
+    if (st == ESP_ZB_ZDP_STATUS_SUCCESS) ota_confirm();
     ping_record(st == ESP_ZB_ZDP_STATUS_SUCCESS, (uint32_t)((esp_timer_get_time() - s_ping_t0) / 1000));
 }
 
@@ -304,9 +357,102 @@ static void identify_cb(uint8_t on)
     s_identify = on;
 }
 
+static void ota_close(void)
+{
+    if (s_ota_open) esp_ota_abort(s_ota_h);
+    s_ota_open = false;
+    s_ota_tag = false;
+    s_ota_off = s_ota_total = s_ota_want = 0;
+    s_ota_pct = -1;
+}
+
+/* roda no contexto da pilha: nao bloquear (o apagamento e feito aos poucos) */
+static esp_err_t ota_value(const esp_zb_zcl_ota_upgrade_value_message_t *m)
+{
+    if (m->info.status != ESP_ZB_ZCL_STATUS_SUCCESS) return ESP_OK;
+    esp_err_t e = ESP_OK;
+    switch (m->upgrade_status) {
+    case ESP_ZB_ZCL_OTA_UPGRADE_STATUS_START: {
+        ota_close();
+        s_ota_part = esp_ota_get_next_update_partition(NULL);
+        if (!s_ota_part) { outf("ERR,OTA sem slot livre"); return ESP_FAIL; }
+        esp_app_desc_t d;
+        if (esp_ota_get_partition_description(s_ota_part, &d) == ESP_OK && !strcmp(d.project_name, "zigprobe"))
+            outf("OK,OTA a sonda do slot %s sai (router instalado fica sozinho)", s_ota_part->label);
+        e = esp_ota_begin(s_ota_part, OTA_WITH_SEQUENTIAL_WRITES, &s_ota_h);
+        if (e != ESP_OK) { outf("ERR,OTA begin %s", esp_err_to_name(e)); return e; }
+        s_ota_open = true;
+        outf("OK,OTA comecou: %s -> slot %s", FW_VER, s_ota_part->label);
+        break;
+    }
+    case ESP_ZB_ZCL_OTA_UPGRADE_STATUS_RECEIVE: {
+        if (!s_ota_open) return ESP_FAIL;
+        s_ota_total = m->ota_header.image_size;
+        const uint8_t *d = m->payload;
+        uint32_t n = m->payload_size;
+        if (!n || !d) break;
+        s_ota_off += n;
+        if (!s_ota_tag) {   /* 1o bloco: sub-elemento tag(2) + tamanho(4) */
+            if (n <= 6) { outf("ERR,OTA bloco curto"); return ESP_FAIL; }
+            uint16_t tag = d[0] | (d[1] << 8);
+            uint32_t len = d[2] | (d[3] << 8) | ((uint32_t)d[4] << 16) | ((uint32_t)d[5] << 24);
+            if (tag != 0 || len + 6 > s_ota_total || len < 1024) {
+                outf("ERR,OTA sub-elemento tag %u len %" PRIu32 " / %" PRIu32, tag, len, s_ota_total);
+                return ESP_FAIL;
+            }
+            s_ota_tag = true;
+            s_ota_want = len + 6;
+            d += 6;
+            n -= 6;
+        }
+        e = esp_ota_write(s_ota_h, d, n);
+        if (e != ESP_OK) { outf("ERR,OTA write %s", esp_err_to_name(e)); return e; }
+        int pct = s_ota_want ? (int)(100ULL * s_ota_off / s_ota_want) : 0;
+        if (pct / 10 != s_ota_pct / 10) outf("OK,OTA %d%%", pct);
+        s_ota_pct = pct;
+        break;
+    }
+    case ESP_ZB_ZCL_OTA_UPGRADE_STATUS_CHECK:
+        e = (s_ota_open && s_ota_tag && s_ota_off == s_ota_want) ? ESP_OK : ESP_FAIL;
+        if (e != ESP_OK) outf("ERR,OTA tamanho %" PRIu32 " / %" PRIu32, s_ota_off, s_ota_want);
+        break;
+    case ESP_ZB_ZCL_OTA_UPGRADE_STATUS_FINISH:
+        if (!s_ota_open) return ESP_FAIL;
+        s_ota_open = false;
+        e = esp_ota_end(s_ota_h);          /* confere checksum + SHA-256 */
+        if (e == ESP_OK) e = esp_ota_set_boot_partition(s_ota_part);
+        if (e != ESP_OK) { outf("ERR,OTA imagem %s", esp_err_to_name(e)); ota_close(); return e; }
+        ota_flag(1);
+        outf("OK,OTA gravado e conferido (%" PRIu32 " bytes), reiniciando", s_ota_total);
+        vTaskDelay(pdMS_TO_TICKS(300));
+        esp_restart();
+        break;
+    case ESP_ZB_ZCL_OTA_UPGRADE_STATUS_ABORT:
+    case ESP_ZB_ZCL_OTA_UPGRADE_STATUS_ERROR:
+        if (s_ota_open) outf("ERR,OTA interrompido em %" PRIu32 " / %" PRIu32, s_ota_off, s_ota_total);
+        ota_close();
+        break;
+    default:
+        break;
+    }
+    return e;
+}
+
 static esp_err_t action_cb(esp_zb_core_action_callback_id_t id, const void *msg)
 {
-    return ESP_OK;
+    switch (id) {
+    case ESP_ZB_CORE_OTA_UPGRADE_VALUE_CB_ID:
+        return ota_value((const esp_zb_zcl_ota_upgrade_value_message_t *)msg);
+    case ESP_ZB_CORE_OTA_UPGRADE_QUERY_IMAGE_RESP_CB_ID: {
+        const esp_zb_zcl_ota_upgrade_query_image_resp_message_t *r = msg;
+        if (r->info.status == ESP_ZB_ZCL_STATUS_SUCCESS)
+            outf("OK,OTA imagem oferecida: versao %06" PRIx32 " (%" PRIu32 " bytes)", r->file_version, r->image_size);
+        if (s_ota_verify) { outf("ERR,OTA recusado: versao atual ainda nao confirmada (sem ping)"); return ESP_FAIL; }
+        return ESP_OK;
+    }
+    default:
+        return ESP_OK;
+    }
 }
 
 static void zb_task(void *arg)
@@ -350,6 +496,25 @@ static void zb_task(void *arg)
     esp_zb_custom_cluster_add_custom_attr(th, ATTR_STATUS, ESP_ZB_ZCL_ATTR_TYPE_OCTET_STRING,
                                           ESP_ZB_ZCL_ATTR_ACCESS_READ_ONLY | ESP_ZB_ZCL_ATTR_ACCESS_REPORTING, st0);
     esp_zb_cluster_list_add_custom_cluster(cl, th, ESP_ZB_ZCL_CLUSTER_SERVER_ROLE);
+    /* OTA Upgrade cliente (v0.10): o Z2M atualiza pela aba OTA */
+    esp_zb_ota_cluster_cfg_t ocfg = {
+        .ota_upgrade_file_version = ota_file_ver(),
+        .ota_upgrade_downloaded_file_ver = 0xFFFFFFFF,
+        .ota_upgrade_manufacturer = OTA_MANUF,
+        .ota_upgrade_image_type = OTA_IMG,
+    };
+    esp_zb_attribute_list_t *ota = esp_zb_ota_cluster_create(&ocfg);
+    esp_zb_zcl_ota_upgrade_client_variable_t ovar = {
+        .timer_query = ESP_ZB_ZCL_OTA_UPGRADE_QUERY_TIMER_COUNT_DEF,
+        .hw_version = OTA_HW,
+        .max_data_size = 64,
+    };
+    uint16_t osrv = 0xffff;
+    uint8_t oep = 0xff;
+    esp_zb_ota_cluster_add_attr(ota, ESP_ZB_ZCL_ATTR_OTA_UPGRADE_CLIENT_DATA_ID, &ovar);
+    esp_zb_ota_cluster_add_attr(ota, ESP_ZB_ZCL_ATTR_OTA_UPGRADE_SERVER_ADDR_ID, &osrv);
+    esp_zb_ota_cluster_add_attr(ota, ESP_ZB_ZCL_ATTR_OTA_UPGRADE_SERVER_ENDPOINT_ID, &oep);
+    esp_zb_cluster_list_add_ota_cluster(cl, ota, ESP_ZB_ZCL_CLUSTER_CLIENT_ROLE);
     esp_zb_ep_list_t *eps = esp_zb_ep_list_create();
     esp_zb_endpoint_config_t ec = {
         .endpoint = EP,
@@ -758,6 +923,20 @@ void app_main(void)
         nvs_flash_init();
     }
 
+    /* rollback (v0.10): versao vinda de um OTA so vale depois de entrar na rede;
+       vinda da sonda/cabo vale na hora */
+    esp_ota_img_states_t ost;
+    bool pend = esp_ota_get_state_partition(esp_ota_get_running_partition(), &ost) == ESP_OK &&
+                ost == ESP_OTA_IMG_PENDING_VERIFY;
+    uint8_t ov = 0;
+    nvs_handle_t oh;
+    if (nvs_open("zr", NVS_READONLY, &oh) == ESP_OK) { nvs_get_u8(oh, "otav", &ov); nvs_close(oh); }
+    if (pend && ov) s_ota_verify = true;
+    else {
+        if (pend) esp_ota_mark_app_valid_cancel_rollback();
+        if (ov) ota_flag(0);    /* bootloader sem rollback: nada a confirmar */
+    }
+
     gpio_config_t io = {
         .pin_bit_mask = (1ULL << RF_SW_EN) | (1ULL << RF_ANT_SEL) | (1ULL << LED_PIN),
         .mode = GPIO_MODE_OUTPUT,
@@ -799,7 +978,8 @@ void app_main(void)
     ESP_ERROR_CHECK(esp_zb_platform_config(&pc));
 
     vTaskDelay(pdMS_TO_TICKS(1000));
-    outf("OK,BOOT ZigRouter " FW_VER " ant %s", s_ant_ext ? "EXT" : "INT");
+    outf("OK,BOOT ZigRouter " FW_VER " ant %s%s", s_ant_ext ? "EXT" : "INT",
+         s_ota_verify ? " (OTA: confirma no 1o ping ao coordenador)" : "");
     xTaskCreate(zb_task, "zb", 6144, NULL, 5, NULL);
     xTaskCreate(telem_task, "telem", 4096, NULL, 3, NULL);
     xTaskCreate(cmd_task, "cmd", 3072, NULL, 4, NULL);

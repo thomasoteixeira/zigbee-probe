@@ -1,4 +1,4 @@
-# TH Zigbee Field Analyzer — v0.9
+# TH Zigbee Field Analyzer — v0.10
 
 Diagnóstico da rede Zigbee de Araruama com **Cardputer ADV + Seeed XIAO ESP32-C6**.
 
@@ -93,9 +93,20 @@ Router Zigbee de verdade para o XIAO C6 (esp-zigbee-sdk 1.6, pilha ZBOSS), feito
 - **Z2M e HA:** copie `4-Z2M-e-HA/zigrouter.mjs` (também está na release) para `/config/zigbee2mqtt/external_converters/`, reinicie o Z2M e dê *Reconfigure* no router. Ele vira um dispositivo suportado com sensores: nota, melhor LQI, routers fortes, LQI do coordenador, próximo salto e custo, ping (% e ms), filhos, erros de rede, uptime, TX, antena e temperatura. `zigrouter-card.yaml` é um cartão pronto para o painel (troque `zigrouter_sala` pelo nome do router). O router responde ao networkmap com rotas (Mgmt_Lqi e Mgmt_Rtg), ao contrário da maioria dos Tuya.
 
 #### Instalar um ZigRouter definitivo
-1. Grave `C6-zigrouter-completo-0x0.bin` no C6, ligue numa fonte USB boa (5 V/1 A) e pareie (*Permit join*). Dê a ele um nome no Z2M (ex.: `zigrouter_sala`).
+1. Grave `C6-zigrouter-final-0x0.bin` (v0.10+; só o router, o outro slot fica livre para o OTA) no C6 pelo Chrome em 0x0, ligue numa fonte USB boa (5 V/1 A) e pareie (*Permit join*). Dê a ele um nome no Z2M (ex.: `zigrouter_sala`). O `C6-zigrouter-completo-0x0.bin` (router + sonda) é para o C6 de bancada.
 2. Escolha o lugar: com o Cardputer pelo cabo, deixe 2–3 min em cada candidato e grave o retrato (ENTER). Prefira nota ≥ 75, ≥ 2 routers fortes e, de preferência, o coordenador ou outro C6 como próximo salto. Entre o buraco e a malha boa, mais perto da malha boa.
 3. Depois de instalado, acompanhe a nota e o ping no HA. Rode o networkmap (com rotas) à noite e compare a dependência de Tuya com a baseline.
+
+#### Atualizar os ZigRouters pelo Z2M (OTA, v0.10)
+1. Uma vez só, no `configuration.yaml` do Z2M:
+   ```yaml
+   ota:
+     zigbee_ota_override_index_location: https://github.com/thomasoteixeira/zigbee-probe/releases/latest/download/zigrouter-ota-index.json
+   ```
+   e o `zigrouter.mjs` da v0.10 em `external_converters` (ele declara OTA). Reinicie o Z2M.
+2. Router que ainda está < 0.10 não tem o cluster OTA: grave a 0.10 uma vez (Chrome, cabo ou Cardputer) e dê **Interview** no Z2M para ele ver o cluster.
+3. Daí em diante: aba **OTA** do Z2M → *Check* → *Update* (cada router leva uns 15–40 min; de madrugada é melhor). O router grava o outro slot e reinicia; se o coordenador não responder a um ping antes do próximo reinício, ele volta sozinho para a versão anterior (rollback; só com o bootloader da 0.10+, isto é, gravado pela imagem final/completa).
+4. Num C6 com a sonda no outro slot, o OTA apaga a sonda (o router instalado fica sozinho). Não atualize o C6 de bancada pelo Z2M.
 
 - Trocar de app (`APP PROBE`) não tira o router da rede: a rede fica na partição `zb_storage`, que a sonda não toca.
 

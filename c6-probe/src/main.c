@@ -108,7 +108,7 @@
 #include "soc/soc.h"
 #include "soc/lp_aon_reg.h"
 
-#define FW_VER      "0.9.11"
+#define FW_VER      "0.10.0"
 #define LINK_UART   UART_NUM_1
 #define LINK_TX     16      /* XIAO D6 */
 #define LINK_RX     17      /* XIAO D7 */
@@ -1083,6 +1083,8 @@ static void rx_task(void *arg)
 
 void app_main(void)
 {
+    /* v0.10: o bootloader tem rollback (para o OTA do router); a sonda vale na hora */
+    esp_ota_mark_app_valid_cancel_rollback();
     esp_err_t r = nvs_flash_init();
     if (r == ESP_ERR_NVS_NO_FREE_PAGES || r == ESP_ERR_NVS_NEW_VERSION_FOUND) {
         nvs_flash_erase();

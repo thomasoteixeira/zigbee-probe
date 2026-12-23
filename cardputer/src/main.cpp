@@ -45,7 +45,7 @@
 #include <esp_mac.h>
 #include "zp_core.h"   // core comum com o Dial (core/ deste repo)
 
-#define APP_VER "0.9.11"
+#define APP_VER "0.10.0"
 
 // ---------------------------------------------------------------- config
 // Analise (linhas da sonda, quem foi ouvido, ponto, nota, CSV) no core comum

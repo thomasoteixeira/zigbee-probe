@@ -18,6 +18,11 @@
 //
 // O Z2M so le o swBuildId do Basic na entrevista: com a versao no status o
 // converter atualiza o "Firmware build" sozinho depois de regravar o router.
+// OTA (v0.10): com `ota.zigbee_ota_override_index_location:
+// https://github.com/thomasoteixeira/zigbee-probe/releases/latest/download/zigrouter-ota-index.json`
+// no configuration.yaml, a aba OTA do Z2M mostra e instala a versao nova.
+// Depois de gravar a 0.10 pela 1a vez (cabo/Chrome/Cardputer), faca "Interview"
+// no router para o Z2M ver o cluster OTA.
 // candidate_score_ready: com o router 0.9.8+ vem dele (10 min na rede desde a
 // ultima entrada e 5+ pings); antes, 10 min ligado e com pings.
 import {Zcl} from 'zigbee-herdsman';
@@ -137,5 +142,7 @@ export default {
         e.numeric('tx_power', ea.STATE).withUnit('dBm'),
         e.text('antenna', ea.STATE),
     ],
-    ota: false,
+    // v0.10: OTA pelo Z2M (aba OTA). Indice: ota.zigbee_ota_override_index_location
+    // no configuration.yaml (ver README). Router < 0.10 nao tem o cluster OTA.
+    ota: true,
 };
