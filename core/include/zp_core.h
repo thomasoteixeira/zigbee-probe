@@ -26,7 +26,7 @@ extern "C" {
 #define ZP_REG_MAX 200
 #define ZP_WALK_MS 30000u
 
-#define ZP_CORE_VERSION "1.0.0"
+#define ZP_CORE_VERSION "1.1.0"
 #define ZP_CSV_SCHEMA 2
 
 /* how the probe's lines reach the host: wired (UART, USB) has no packet loss
@@ -38,6 +38,8 @@ typedef struct {
     uint64_t ieee;
     char type;    /* C R E */
     char label[24];
+    char room[24]; /* "[Comodo] ..." of the name, normalized (zp_norm); "" = none (1.1) */
+    uint8_t net;   /* 0 = network A (devices.csv), 1 = network B (devices_b.csv) (1.1) */
 } zp_reg_t;
 
 typedef struct {
@@ -82,6 +84,45 @@ typedef struct {
 
 enum { ZP_Q_OK = 0, ZP_Q_PARTIAL = 1, ZP_Q_INVALID = 2 };
 
+/* Redes A x B (core 1.1, zigbee-probe 0.11): at one spot, how each of two
+ * networks is heard. The probe's "CMP a b" does, per channel, a beacon
+ * request (K lines, one per beacon) and 40 ED samples (I line); the host
+ * repeats it every few seconds. */
+#define ZP_DUAL_MAX 64
+#define ZP_DUAL_ROUNDS 8
+typedef struct {
+    uint16_t src;
+    uint8_t net;           /* 0 = A, 1 = B */
+    int8_t best;
+    int16_t sum;           /* RSSI sum over n beacons */
+    uint8_t n, lqi, depth;
+    bool rcap, edcap;      /* takes a new router / end device */
+} zp_dual_r_t;
+
+typedef struct {
+    int score;             /* 0-100 (0 = nothing heard) */
+    int routers, good;     /* routers that answered / with mean >= -80 */
+    int best;              /* mean RSSI of the strongest, -127 = none */
+    uint16_t best_src;
+    int best_depth;        /* -1 = none */
+    int coord;             /* coordinator mean RSSI, -127 = not heard */
+    int edcap;             /* routers >= -85 with room for a new end device */
+    int ed_p50, ed_n;      /* channel energy (mean of the p50s), readings */
+    int interf;            /* 0-100 from ED only, -1 = no reading */
+} zp_dual_net_t;
+
+enum { ZP_V_STAY = 0, ZP_V_MIGRATE = 1, ZP_V_LATER = 2, ZP_V_NONE = 3 };
+
+typedef struct {
+    zp_dual_net_t net[2];
+    int rounds;
+    int quality;           /* ZP_Q_*; invalid = no verdict */
+    char why[32];
+    int v_router, v_end;   /* verdict for a router (mains) / a battery end device */
+    char vwhy[40];
+    bool a_thin;           /* at most 1 good router of A left here */
+} zp_dual_res_t;
+
 typedef struct {
     /* configuration */
     uint16_t pan;
@@ -121,12 +162,31 @@ typedef struct {
     int wk_no_ch;                 /* heartbeats without the channel: not confirmed */
     int wk_link;                  /* ZP_LINK_* (zp_walk_link) */
     uint32_t wk_link_rx, wk_link_lost; /* ESP-NOW packets during the walk (zp_walk_link) */
+
+    /* Redes A x B (1.1) */
+    uint16_t pan2;                /* network B: config pan2= or the other one of the SCAN; 0xffff = unknown */
+    int channel2;                 /* 0 = unknown */
+    bool dual;
+    int dual_ch[2];
+    uint16_t dual_pan[2];         /* 0xffff in B = take the first other PAN heard on that channel */
+    zp_dual_r_t dr[ZP_DUAL_MAX];
+    int ndr, dual_rounds;
+    int dual_ed_n[2], dual_ed_sum[2];
 } zp_core_t;
 
 void zp_init(zp_core_t *z, uint16_t pan, int channel);
 
 /* devices.csv: "ieee,nwk,type,label,name" (header line is skipped by the caller) */
 bool zp_reg_add_csv(zp_core_t *z, const char *line);
+/* Same, for network 0 (A, devices.csv) or 1 (B, devices_b.csv). Lookups by
+ * nwk/ieee (zp_reg_by_*) only see network A; zp_reg_by_nwk_net sees either. */
+bool zp_reg_add_csv_net(zp_core_t *z, const char *line, int net);
+int zp_reg_by_nwk_net(const zp_core_t *z, uint16_t a, int net);
+/* Lowercase ASCII, Portuguese accents (UTF-8) removed, spaces collapsed. */
+void zp_norm(const char *in, char *out, size_t n);
+/* A device belongs to a point when its room (zp_reg_t.room) starts the point
+ * name: room "suite master" -> points "Suite Master", "Suite Master Varanda". */
+bool zp_room_in_point(const char *room, const char *point);
 
 /* One line from the probe (without '\n'); modified in place. Returns the
  * line type ('H', 'R', ...) or 0 when rejected (bad checksum, other PAN).
@@ -210,6 +270,25 @@ int zp_summary_csv(const zp_core_t *z, const zp_result_t *r, const zp_meta_t *m,
 const char *zp_csv_clean(const char *s, char *out, size_t n);
 /* Detail rows for every device with walk data; calls emit() per row. */
 void zp_detail_csv(const zp_core_t *z, const zp_meta_t *m, void (*emit)(const char *row, void *ctx), void *ctx);
+
+/* ------------------------------------------------------------ Redes A x B (1.1) */
+/* The other network of the last SCAN (not pan_a; most beacons): index in nets[], -1 = none. */
+int zp_scan_other(const zp_core_t *z, uint16_t pan_a);
+void zp_dual_start(zp_core_t *z, int ch_a, uint16_t pan_a, int ch_b, uint16_t pan_b);
+void zp_dual_finish(zp_core_t *z, zp_dual_res_t *r);
+/* Pure rules (tests): score of one network at the spot and the verdict. */
+int zp_dual_score(int best, int good, int depth, int interf);
+int zp_dual_verdict(int score_a, int score_b, int routers_b, bool end_device, int edcap_b, char *why, size_t n);
+const char *zp_verdict_text(int v); /* "migra", "fica", "depois", "sem B" */
+/* "COORD", the devices*.csv label or "0x1a2b" */
+const char *zp_dual_label(const zp_core_t *z, const zp_dual_r_t *d, char buf[24]);
+
+extern const char ZP_REDES_HDR[];
+extern const char ZP_REDES_DISP_HDR[];
+int zp_redes_csv(const zp_core_t *z, const zp_dual_res_t *r, const zp_meta_t *m, char *out, size_t n);
+/* One row per device of network A in the point's room, with its verdict. */
+void zp_redes_disp_csv(const zp_core_t *z, const zp_dual_res_t *r, const zp_meta_t *m,
+                       void (*emit)(const char *row, void *ctx), void *ctx);
 
 #ifdef __cplusplus
 }

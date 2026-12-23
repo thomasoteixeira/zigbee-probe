@@ -27,6 +27,7 @@ void zp_init(zp_core_t *z, uint16_t pan, int channel)
     z->ed_last_busy = -1;
     for (int c = 0; c < 27; c++) z->ed[c] = z->ed_avg[c] = -128;
     z->wifi_ch = zp_wifi_ch_for_zigbee(channel);
+    z->pan2 = 0xffff;
 }
 
 /* ------------------------------------------------------------ registry (loadRegistry) */
@@ -34,18 +35,73 @@ void zp_init(zp_core_t *z, uint16_t pan, int channel)
 int zp_reg_by_nwk(const zp_core_t *z, uint16_t a)
 {
     for (int i = 0; i < z->nreg; i++)
-        if (z->reg[i].nwk == a) return i;
+        if (z->reg[i].nwk == a && !z->reg[i].net) return i;
     return -1;
 }
 
 int zp_reg_by_ieee(const zp_core_t *z, uint64_t x)
 {
     for (int i = 0; i < z->nreg; i++)
-        if (z->reg[i].ieee == x) return i;
+        if (z->reg[i].ieee == x && !z->reg[i].net) return i;
     return -1;
 }
 
 bool zp_reg_add_csv(zp_core_t *z, const char *line)
+{
+    return zp_reg_add_csv_net(z, line, 0);
+}
+
+int zp_reg_by_nwk_net(const zp_core_t *z, uint16_t a, int net)
+{
+    for (int i = 0; i < z->nreg; i++)
+        if (z->reg[i].nwk == a && z->reg[i].net == net) return i;
+    return -1;
+}
+
+void zp_norm(const char *in, char *out, size_t n)
+{
+    size_t k = 0;
+    bool sp = true; /* drops leading and repeated spaces */
+    if (!n) return;
+    for (const unsigned char *p = (const unsigned char *)in; *p && k + 1 < n; p++) {
+        unsigned char c = *p;
+        if (c == 0xc3 && p[1]) { /* Latin-1 supplement in UTF-8: accented vowels, c cedilla, n tilde */
+            unsigned char d = p[1] | 0x20; /* upper -> lower (0x80-0x9e -> 0xa0-0xbe) */
+            p++;
+            if (d >= 0xa0 && d <= 0xa5) c = 'a';
+            else if (d == 0xa7) c = 'c';
+            else if (d >= 0xa8 && d <= 0xab) c = 'e';
+            else if (d >= 0xac && d <= 0xaf) c = 'i';
+            else if (d == 0xb1) c = 'n';
+            else if (d >= 0xb2 && d <= 0xb6) c = 'o';
+            else if (d >= 0xb9 && d <= 0xbc) c = 'u';
+            else continue;
+        } else if (c >= 0x80) {
+            continue;
+        }
+        if (c >= 'A' && c <= 'Z') c += 32;
+        bool is_sp = c == ' ' || c == '\t' || c == '_' || c == '-';
+        if (is_sp) {
+            if (sp) continue;
+            c = ' ';
+        }
+        sp = is_sp;
+        out[k++] = (char)c;
+    }
+    while (k && out[k - 1] == ' ') k--;
+    out[k] = 0;
+}
+
+bool zp_room_in_point(const char *room, const char *point)
+{
+    if (!room || !room[0]) return false;
+    char p[48];
+    zp_norm(point, p, sizeof(p));
+    size_t l = strlen(room);
+    return !strncmp(p, room, l) && (p[l] == 0 || p[l] == ' ');
+}
+
+bool zp_reg_add_csv_net(zp_core_t *z, const char *line, int net)
 {
     if (z->nreg >= ZP_REG_MAX) return false;
     const char *c1 = strchr(line, ',');
@@ -61,6 +117,17 @@ bool zp_reg_add_csv(zp_core_t *z, const char *line)
     if (n > sizeof(d->label) - 1) n = sizeof(d->label) - 1;
     memcpy(d->label, c3 + 1, n);
     d->label[n] = 0;
+    d->net = net ? 1 : 0;
+    d->room[0] = 0;
+    /* room: "[Suite Master] Interruptor Porta" (5th column, the Z2M name) */
+    const char *ob = c4 ? strchr(c4 + 1, '[') : NULL;
+    const char *cb = ob ? strchr(ob, ']') : NULL;
+    if (cb && cb - ob < 48) {
+        char tmp[48];
+        memcpy(tmp, ob + 1, cb - ob - 1);
+        tmp[cb - ob - 1] = 0;
+        zp_norm(tmp, d->room, sizeof(d->room));
+    }
     z->nreg++;
     return true;
 }
@@ -255,6 +322,39 @@ static void walk_on_ed(zp_core_t *z, int ch, int ns, int p50, int mx, int busy)
     z->wk_ed_busy_sum += busy;
 }
 
+/* Redes A x B: one beacon from the CMP command */
+static void dual_add(zp_core_t *z, int ch, uint16_t pan, uint16_t src, int rssi, int lqi, int depth, bool rcap,
+                     bool edcap)
+{
+    int net = -1;
+    if (ch == z->dual_ch[0] && pan == z->dual_pan[0]) net = 0;
+    else if (ch == z->dual_ch[1] && pan != z->dual_pan[0]) {
+        if (z->dual_pan[1] == 0xffff) z->dual_pan[1] = pan; /* B not configured: first other PAN */
+        if (pan == z->dual_pan[1]) net = 1;
+    }
+    if (net < 0) return;
+    zp_dual_r_t *d = NULL;
+    for (int i = 0; i < z->ndr; i++)
+        if (z->dr[i].src == src && z->dr[i].net == net) d = &z->dr[i];
+    if (!d) {
+        if (z->ndr >= ZP_DUAL_MAX) return;
+        d = &z->dr[z->ndr++];
+        memset(d, 0, sizeof(*d));
+        d->src = src;
+        d->net = (uint8_t)net;
+        d->best = -127;
+    }
+    if (d->n < 255) {
+        d->n++;
+        d->sum += rssi;
+    }
+    if (rssi > d->best) d->best = (int8_t)rssi;
+    d->lqi = (uint8_t)lqi;
+    d->depth = (uint8_t)depth;
+    d->rcap = rcap;
+    d->edcap = edcap;
+}
+
 bool zp_ck_accept(zp_core_t *z, char *line)
 {
     bool has_ck = strrchr(line, '*') != NULL;
@@ -331,6 +431,17 @@ char zp_parse(zp_core_t *z, char *line, uint32_t now)
         z->ed_last_p50 = atoi(f[4]);
         z->ed_last_busy = atoi(f[7]);
         walk_on_ed(z, atoi(f[1]), atoi(f[2]), z->ed_last_p50, atoi(f[6]), z->ed_last_busy);
+        if (z->dual && atoi(f[2]) >= 20)
+            for (int k = 0; k < 2; k++)
+                if (atoi(f[1]) == z->dual_ch[k]) {
+                    z->dual_ed_n[k]++;
+                    z->dual_ed_sum[k] += z->ed_last_p50;
+                    break; /* same channel twice: counts for A */
+                }
+    } else if (t == 'K' && n >= 9) {
+        if (!frame_ok(z, f[1], f[4]) || !z->dual) return t;
+        dual_add(z, atoi(f[1]), (uint16_t)hex(f[2]), (uint16_t)hex(f[3]), atoi(f[4]), atoi(f[5]), atoi(f[6]),
+                 f[7][0] == '1', f[8][0] == '1');
     } else if (t == 'D' && n >= 12) {
         if (!frame_ok(z, f[1], f[2])) return 0;
         uint16_t pan = (uint16_t)hex(f[4]);
@@ -383,6 +494,8 @@ char zp_parse(zp_core_t *z, char *line, uint32_t now)
         } else if (!strcmp(f[1], "scan_end")) {
             z->scan_busy = false;
             z->scan_done = true;
+        } else if (!strcmp(f[1], "cmp_end") && z->dual) {
+            z->dual_rounds++;
         }
     }
     return t;
@@ -710,4 +823,188 @@ int zp_cleanest(const zp_core_t *z, const int wifi_n[27])
             best = ch;
     }
     return best;
+}
+
+/* ------------------------------------------------------------ Redes A x B (core 1.1) */
+
+int zp_scan_other(const zp_core_t *z, uint16_t pan_a)
+{
+    int best = -1;
+    for (int i = 0; i < z->nnets; i++) {
+        const zp_net_t *n = &z->nets[i];
+        if (n->pan == pan_a || n->ch < 11 || n->ch > 26) continue;
+        if (best < 0 || n->n > z->nets[best].n || (n->n == z->nets[best].n && n->rssi > z->nets[best].rssi))
+            best = i;
+    }
+    return best;
+}
+
+void zp_dual_start(zp_core_t *z, int ch_a, uint16_t pan_a, int ch_b, uint16_t pan_b)
+{
+    z->dual = true;
+    z->dual_ch[0] = ch_a;
+    z->dual_ch[1] = ch_b;
+    z->dual_pan[0] = pan_a;
+    z->dual_pan[1] = pan_b;
+    z->ndr = 0;
+    z->dual_rounds = 0;
+    z->dual_ed_n[0] = z->dual_ed_n[1] = 0;
+    z->dual_ed_sum[0] = z->dual_ed_sum[1] = 0;
+}
+
+/* Same 60 + 40 as the point score (best router, routers >= -80), minus the
+   depth (each hop past 2: -5, max -15) and the channel energy (medium -5,
+   high -10). Nothing heard = 0. */
+int zp_dual_score(int best, int good, int depth, int interf)
+{
+    if (best <= -127) return 0;
+    int s = clampi((best + 95) * 60 / 45, 0, 60) + (good < 4 ? good : 4) * 10;
+    if (depth > 2) s -= clampi((depth - 2) * 5, 0, 15);
+    if (interf >= 50) s -= 10;
+    else if (interf >= 25) s -= 5;
+    return clampi(s, 0, 100);
+}
+
+/* Migrate: B at least 15 better, or A weak (< 50) and B ok (>= 50). Stay: A
+   ok. Later: both weak, or (end device) no router of B with room for a child
+   here. No B: no beacon of B at this spot. */
+int zp_dual_verdict(int sa, int sb, int routers_b, bool end_device, int edcap_b, char *why, size_t n)
+{
+    if (routers_b <= 0) {
+        snprintf(why, n, "B nao chega aqui");
+        return ZP_V_NONE;
+    }
+    int v;
+    if (sb >= sa + 15) {
+        v = ZP_V_MIGRATE;
+        snprintf(why, n, "B +%d", sb - sa);
+    } else if (sa < 50 && sb >= 50) {
+        v = ZP_V_MIGRATE;
+        snprintf(why, n, "A fraca e B ok");
+    } else if (sa >= 50) {
+        v = ZP_V_STAY;
+        snprintf(why, n, "A ok");
+    } else {
+        v = ZP_V_LATER;
+        snprintf(why, n, "as duas fracas");
+    }
+    if (v == ZP_V_MIGRATE && end_device && edcap_b <= 0) {
+        snprintf(why, n, "B sem pai com vaga");
+        return ZP_V_LATER;
+    }
+    return v;
+}
+
+const char *zp_verdict_text(int v)
+{
+    switch (v) {
+    case ZP_V_MIGRATE: return "migra";
+    case ZP_V_STAY: return "fica";
+    case ZP_V_LATER: return "depois";
+    default: return "sem B";
+    }
+}
+
+const char *zp_dual_label(const zp_core_t *z, const zp_dual_r_t *d, char buf[24])
+{
+    if (d->src == 0x0000) return "COORD";
+    int r = zp_reg_by_nwk_net(z, d->src, d->net);
+    if (r >= 0) return z->reg[r].label;
+    snprintf(buf, 24, "0x%04x", d->src);
+    return buf;
+}
+
+void zp_dual_finish(zp_core_t *z, zp_dual_res_t *r)
+{
+    z->dual = false;
+    memset(r, 0, sizeof(*r));
+    r->rounds = z->dual_rounds;
+    for (int k = 0; k < 2; k++) {
+        zp_dual_net_t *t = &r->net[k];
+        t->best = t->coord = -127;
+        t->best_depth = -1;
+        t->ed_n = z->dual_ed_n[k];
+        t->ed_p50 = t->ed_n ? z->dual_ed_sum[k] / t->ed_n : -128;
+        t->interf = t->ed_n ? zp_interf_score(t->ed_p50, 0, 0, false) : -1;
+        for (int i = 0; i < z->ndr; i++) {
+            const zp_dual_r_t *d = &z->dr[i];
+            if (d->net != k || !d->n) continue;
+            int m = d->sum / d->n;
+            t->routers++;
+            if (m >= -80) t->good++;
+            if (d->src == 0x0000) t->coord = m;
+            if (m >= -85 && d->edcap) t->edcap++;
+            if (m > t->best) {
+                t->best = m;
+                t->best_src = d->src;
+                t->best_depth = d->depth;
+            }
+        }
+        t->score = zp_dual_score(t->best, t->good, t->best_depth, t->interf < 0 ? 0 : t->interf);
+    }
+    /* quality: at least 4 rounds (of 8); ED on both channels in half of them */
+    if (r->rounds < 4) {
+        r->quality = ZP_Q_INVALID;
+        snprintf(r->why, sizeof(r->why), "rodadas %d/%d", r->rounds, ZP_DUAL_ROUNDS);
+    } else if (r->rounds < ZP_DUAL_ROUNDS - 1 || r->net[0].ed_n * 2 < r->rounds || r->net[1].ed_n * 2 < r->rounds) {
+        r->quality = ZP_Q_PARTIAL;
+        snprintf(r->why, sizeof(r->why), "rodadas %d ED %d/%d", r->rounds, r->net[0].ed_n, r->net[1].ed_n);
+    }
+    if (r->quality == ZP_Q_INVALID) {
+        r->v_router = r->v_end = ZP_V_NONE;
+        snprintf(r->vwhy, sizeof(r->vwhy), "medicao invalida");
+        return;
+    }
+    char w2[40];
+    r->v_router = zp_dual_verdict(r->net[0].score, r->net[1].score, r->net[1].routers, false, r->net[1].edcap,
+                                  r->vwhy, sizeof(r->vwhy));
+    r->v_end = zp_dual_verdict(r->net[0].score, r->net[1].score, r->net[1].routers, true, r->net[1].edcap, w2,
+                               sizeof(w2));
+    r->a_thin = r->net[0].good <= 1;
+}
+
+const char ZP_REDES_HDR[] =
+    "schema,capture_id,session,point,location,ms,phase,transport,host,host_ver,probe,probe_ver,core_ver,"
+    "ch_a,pan_a,ch_b,pan_b,rounds,quality,quality_why,"
+    "score_a,routers_a,good_a,best_a,best_a_src,depth_a,coord_a,edcap_a,ed_a,interf_a,"
+    "score_b,routers_b,good_b,best_b,best_b_src,depth_b,coord_b,edcap_b,ed_b,interf_b,"
+    "v_router,v_end,verdict_why,a_thin";
+const char ZP_REDES_DISP_HDR[] =
+    "capture_id,session,point,location,ieee,nwk,label,type,verdict,score_a,score_b";
+
+int zp_redes_csv(const zp_core_t *z, const zp_dual_res_t *r, const zp_meta_t *m, char *out, size_t n)
+{
+    char loc[48], host[32], hv[16], pr[20], pv[16];
+    int k = snprintf(out, n, "%d,%s,%u,%u,%s,%u,%s,%s,%s,%s,%s,%s,%s,%d,%04x,%d,%04x,%d,%s,%s", ZP_CSV_SCHEMA,
+                     m->capture_id ? m->capture_id : "", (unsigned)m->session, (unsigned)m->point,
+                     zp_csv_clean(m->loc, loc, sizeof(loc)), (unsigned)m->ms, m->baseline ? "baseline" : "depois",
+                     m->transport ? m->transport : "", zp_csv_clean(m->host, host, sizeof(host)),
+                     zp_csv_clean(m->host_ver, hv, sizeof(hv)), zp_csv_clean(m->probe, pr, sizeof(pr)),
+                     zp_csv_clean(z->probe_ver, pv, sizeof(pv)), ZP_CORE_VERSION, z->dual_ch[0], z->dual_pan[0],
+                     z->dual_ch[1], z->dual_pan[1], r->rounds, zp_quality_text(r->quality), r->why);
+    for (int i = 0; i < 2 && k > 0 && (size_t)k < n; i++) {
+        const zp_dual_net_t *t = &r->net[i];
+        k += snprintf(out + k, n - k, ",%d,%d,%d,%d,%04x,%d,%d,%d,%d,%d", t->score, t->routers, t->good, t->best,
+                      t->best_src, t->best_depth, t->coord, t->edcap, t->ed_p50, t->interf);
+    }
+    if (k > 0 && (size_t)k < n)
+        k += snprintf(out + k, n - k, ",%s,%s,%s,%d", zp_verdict_text(r->v_router), zp_verdict_text(r->v_end),
+                      r->vwhy, r->a_thin ? 1 : 0);
+    return k;
+}
+
+void zp_redes_disp_csv(const zp_core_t *z, const zp_dual_res_t *r, const zp_meta_t *m,
+                       void (*emit)(const char *row, void *ctx), void *ctx)
+{
+    char row[192], lc[48], lb[24];
+    for (int i = 0; i < z->nreg; i++) {
+        const zp_reg_t *d = &z->reg[i];
+        if (d->net || d->type == 'C' || !zp_room_in_point(d->room, m->loc)) continue;
+        int v = d->type == 'E' ? r->v_end : r->v_router;
+        snprintf(row, sizeof(row), "%s,%u,%u,%s,0x%016llx,%04x,%s,%c,%s,%d,%d", m->capture_id ? m->capture_id : "",
+                 (unsigned)m->session, (unsigned)m->point, zp_csv_clean(m->loc, lc, sizeof(lc)),
+                 (unsigned long long)d->ieee, d->nwk, zp_csv_clean(d->label, lb, sizeof(lb)), d->type,
+                 zp_verdict_text(v), r->net[0].score, r->net[1].score);
+        emit(row, ctx);
+    }
 }

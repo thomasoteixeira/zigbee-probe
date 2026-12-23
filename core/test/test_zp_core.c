@@ -38,6 +38,12 @@ static void emit_count(const char *row, void *ctx)
     (*(int *)ctx)++;
 }
 
+static void emit_count_disp(const char *row, void *ctx)
+{
+    CHECK(commas(row) == commas(ZP_REDES_DISP_HDR));
+    (*(int *)ctx)++;
+}
+
 int main(void)
 {
     zp_init(&z, 0x238b, 25);
@@ -236,6 +242,83 @@ int main(void)
     CHECK(z.nnets == 3 && z.nets[0].pan == 0x1a2b && z.nets[0].n == 9);
     CHECK(zp_scan_pick(&z, false) == 0);
     CHECK(zp_scan_pick(&z, true) == 2); /* same beacons, stronger */
+
+
+    /* ---- Redes A x B (core 1.1) */
+    char nb[48];
+    zp_norm("  Suíte  Master_Varanda ", nb, sizeof(nb));
+    CHECK(!strcmp(nb, "suite master varanda"));
+    zp_norm("ÁREA Gourmet", nb, sizeof(nb));
+    CHECK(!strcmp(nb, "area gourmet"));
+    CHECK(zp_room_in_point("suite master", "Suite Master Varanda"));
+    CHECK(zp_room_in_point("suite master", "Suíte Master"));
+    CHECK(!zp_room_in_point("suite master", "Suite Masterx"));
+    CHECK(!zp_room_in_point("", "Sala"));
+    CHECK(zp_reg_add_csv(&z, "0xa4c138ac817eeca7,90b8,R,Master Int Porta,[Suíte Master] Interruptor Porta"));
+    CHECK(zp_reg_add_csv(&z, "0xa4c13800000000bb,5555,E,Master Temp,[Suite Master] Temperatura"));
+    CHECK(zp_reg_add_csv_net(&z, "0x00124b00000000cc,7777,R,Lav Int B,[Lavanderia] Interruptor", 1));
+    CHECK(!strcmp(z.reg[z.nreg - 3].room, "suite master") && z.reg[z.nreg - 1].net == 1);
+    CHECK(zp_reg_by_nwk(&z, 0x7777) < 0 && zp_reg_by_nwk_net(&z, 0x7777, 1) == z.nreg - 1);
+
+    /* pure rules */
+    CHECK(zp_dual_score(-127, 0, 0, 0) == 0);
+    CHECK(zp_dual_score(-50, 4, 1, 0) == 100);
+    CHECK(zp_dual_score(-50, 4, 5, 60) == 75);  /* -15 depth, -10 energy */
+    CHECK(zp_dual_score(-80, 1, 2, 30) == 25);  /* 20 + 10 - 5 */
+    char vw[40];
+    CHECK(zp_dual_verdict(40, 70, 2, false, 0, vw, sizeof(vw)) == ZP_V_MIGRATE && !strcmp(vw, "B +30"));
+    CHECK(zp_dual_verdict(40, 70, 2, true, 0, vw, sizeof(vw)) == ZP_V_LATER);
+    CHECK(zp_dual_verdict(40, 52, 1, false, 0, vw, sizeof(vw)) == ZP_V_MIGRATE && !strcmp(vw, "A fraca e B ok"));
+    CHECK(zp_dual_verdict(60, 70, 3, false, 2, vw, sizeof(vw)) == ZP_V_STAY);
+    CHECK(zp_dual_verdict(30, 40, 3, false, 2, vw, sizeof(vw)) == ZP_V_LATER);
+    CHECK(zp_dual_verdict(10, 0, 0, false, 0, vw, sizeof(vw)) == ZP_V_NONE);
+    CHECK(!strcmp(zp_verdict_text(ZP_V_MIGRATE), "migra"));
+
+    /* scan: the other network */
+    CHECK(zp_scan_other(&z, 0x238b) == 0);
+
+    /* CMP rounds: A on 25 (weak), B on 23 with PAN unknown (learned) */
+    zp_dual_start(&z, 25, 0x238b, 23, 0xffff);
+    for (int r = 0; r < 8; r++) {
+        CHECK(feed("S,cmp_begin", 50000) == 'S');
+        CHECK(feed("K,25,238b,0000,-88,60,0,1,1", 50000) == 'K');
+        CHECK(feed("K,25,238b,90b8,-84,70,2,1,1", 50000) == 'K');
+        CHECK(feed("K,25,1a2b,4444,-40,200,1,1,1", 50000) == 'K'); /* other PAN on A's channel: ignored */
+        CHECK(feed("I,25,40,-88,-90,-85,-80,10", 50000) == 'I');
+        CHECK(feed(r & 1 ? "K,23,77aa,0000,-62,180,0,1,1" : "K,23,77aa,0000,-60,180,0,1,1", 50000) == 'K');
+        CHECK(feed("K,23,77aa,7777,-75,150,1,1,0", 50000) == 'K');
+        CHECK(feed("I,23,40,-94,-95,-92,-90,0", 50000) == 'I');
+        CHECK(feed("S,cmp_end", 50000) == 'S');
+    }
+    CHECK(z.dual_pan[1] == 0x77aa && z.ndr == 4);
+    zp_dual_res_t dr;
+    zp_dual_finish(&z, &dr);
+    CHECK(!z.dual && dr.rounds == 8 && dr.quality == ZP_Q_OK);
+    CHECK(dr.net[0].routers == 2 && dr.net[0].good == 0 && dr.net[0].coord == -88 && dr.net[0].best == -84);
+    CHECK(dr.net[0].score == 14); /* (11*60/45)=14, no good */
+    CHECK(dr.net[1].routers == 2 && dr.net[1].good == 2 && dr.net[1].coord == -61 && dr.net[1].best_depth == 0);
+    CHECK(dr.net[1].edcap == 1 && dr.net[1].ed_p50 == -95 && dr.net[1].interf == 0);
+    CHECK(dr.net[1].score == 65); /* 45 + 20 */
+    CHECK(dr.v_router == ZP_V_MIGRATE && dr.v_end == ZP_V_MIGRATE && dr.a_thin);
+    char lb2[24];
+    CHECK(!strcmp(zp_dual_label(&z, &z.dr[3], lb2), "Lav Int B"));
+
+    zp_meta_t mm = {.session = 3, .point = 7, .loc = "Suite Master", .ms = 1000, .baseline = true,
+                    .transport = "cabo", .capture_id = "abcd", .host = "cardputer-1", .host_ver = "0.11.0",
+                    .probe = "aa:bb:cc", .wifi_src = ""};
+    char rrow[400];
+    zp_redes_csv(&z, &dr, &mm, rrow, sizeof(rrow));
+    CHECK(commas(rrow) == commas(ZP_REDES_HDR));
+    CHECK(strstr(rrow, ",migra,migra,B +51,1") != NULL);
+    int nd = 0;
+    zp_redes_disp_csv(&z, &dr, &mm, emit_count_disp, &nd);
+    CHECK(nd == 2); /* the two Suite Master devices of A; not the coordinator nor B */
+
+    /* few rounds: invalid, no verdict */
+    zp_dual_start(&z, 25, 0x238b, 23, 0x77aa);
+    CHECK(feed("S,cmp_end", 60000) == 'S');
+    zp_dual_finish(&z, &dr);
+    CHECK(dr.quality == ZP_Q_INVALID && dr.v_router == ZP_V_NONE);
 
     if (fails) {
         fprintf(stderr, "%d failure(s)\n", fails);

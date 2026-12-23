@@ -45,7 +45,7 @@
 #include <esp_mac.h>
 #include "zp_core.h"   // core comum com o Dial (core/ deste repo)
 
-#define APP_VER "0.10.0"
+#define APP_VER "0.11.0"
 
 // ---------------------------------------------------------------- config
 // Analise (linhas da sonda, quem foi ouvido, ponto, nota, CSV) no core comum
@@ -55,6 +55,10 @@ static zp_core_t g_z;
 #define g_pan     g_z.pan
 #define g_walking g_z.walking
 static bool     g_chAuto = true;     // sem channel= no config.txt: SCAN no boot
+// Redes A x B (v0.11): rede B = pan2=/channel2= no config.txt ou a outra rede do SCAN
+static int      g_ch2 = 0;           // 0 = desconhecido
+static uint16_t g_pan2 = 0xffff;     // 0xffff = desconhecido (a 1a outra PAN ouvida no canal B)
+static bool     g_ch2Set = false, g_pan2Set = false;
 static bool     g_panSet = false;
 static int      g_rotation = -1;  // -1 = automatico
 static const uint32_t LINK_BAUD = 460800;
@@ -231,20 +235,28 @@ static void loadConfig() {
       if (c >= 11 && c <= 26) { g_channel = c; g_chAuto = false; }
     } else if (l.startsWith("pan=")) { g_pan = strtoul(l.substring(4).c_str(), nullptr, 16); g_panSet = true; }
     else if (l.startsWith("rotation=")) g_rotation = l.substring(9).toInt();
+    else if (l.startsWith("channel2=")) {
+      int c = l.substring(9).toInt();
+      if (c >= 11 && c <= 26) { g_ch2 = c; g_ch2Set = true; }
+    } else if (l.startsWith("pan2=")) { g_pan2 = strtoul(l.substring(5).c_str(), nullptr, 16); g_pan2Set = true; }
   }
   f.close();
 }
 
 static void loadRegistry() {
-  File f = SD.open("/zigbee/devices.csv");
-  if (!f) return;
-  f.readStringUntil('\n');  // cabecalho
-  while (f.available()) {
-    String l = f.readStringUntil('\n');
-    l.trim();
-    if (l.length()) zp_reg_add_csv(&g_z, l.c_str());
+  // devices.csv = rede A; devices_b.csv (opcional, mesmo formato, do Z2M da rede B) = rede B
+  const char *files[2] = {"/zigbee/devices.csv", "/zigbee/devices_b.csv"};
+  for (int net = 0; net < 2; net++) {
+    File f = SD.open(files[net]);
+    if (!f) continue;
+    f.readStringUntil('\n');  // cabecalho
+    while (f.available()) {
+      String l = f.readStringUntil('\n');
+      l.trim();
+      if (l.length()) zp_reg_add_csv_net(&g_z, l.c_str(), net);
+    }
+    f.close();
   }
-  f.close();
 }
 
 static void loadSession() {
@@ -788,7 +800,7 @@ static uint16_t rssiColor(int r) {
   return TFT_RED;
 }
 
-enum Screen { SCR_LIVE, SCR_WALK, SCR_PONTOS, SCR_SURVEY, SCR_LINK, SCR_ROUTER, SCR_SIST, SCR_MENU, SCR_N };
+enum Screen { SCR_LIVE, SCR_WALK, SCR_PONTOS, SCR_SURVEY, SCR_LINK, SCR_ROUTER, SCR_SIST, SCR_MENU, SCR_REDES, SCR_N };
 static Screen g_scr = SCR_MENU;
 
 // cores da interface
@@ -1766,6 +1778,18 @@ static void runScan() {
     if (g_panSet && n.pan != g_pan) continue;
     if (best < 0 || n.n > g_scanNets[best].n || (n.n == g_scanNets[best].n && n.rssi > g_scanNets[best].rssi)) best = i;
   }
+  // rede B (Redes A x B): a outra PAN com mais beacons, se o config.txt nao fixou
+  {
+    uint16_t pa = best >= 0 ? g_scanNets[best].pan : g_pan;
+    int ob = -1;
+    for (int i = 0; i < (int)g_scanNets.size(); i++) {
+      ScanNet &n = g_scanNets[i];
+      if (n.pan == pa || (g_pan2Set && n.pan != g_pan2)) continue;
+      if (ob < 0 || n.n > g_scanNets[ob].n || (n.n == g_scanNets[ob].n && n.rssi > g_scanNets[ob].rssi)) ob = i;
+    }
+    if (ob >= 0 && !g_ch2Set) g_ch2 = g_scanNets[ob].ch;
+    if (ob >= 0 && !g_pan2Set) g_pan2 = g_scanNets[ob].pan;
+  }
   if (best >= 0) {
     g_pan = g_scanNets[best].pan;
     applyChannel(g_scanNets[best].ch);
@@ -2452,6 +2476,348 @@ static void toggleRaw();
 // ------------------------------------------------------------- menu (v0.7)
 // Lista vertical: ; . escolhem, ENTER ou / abre, numero abre direto,
 // ` (ESC), DEL, TAB ou , voltam.
+
+// ------------------------------------------------------- Redes A x B (v0.11)
+// Um 2o coordenador (rede B) vai dividir a rede de Araruama. Em cada ponto a
+// sonda compara as duas redes do ponto de vista de quem esta ali: CMP a b =
+// beacon request + ED em cada canal (~1,2 s fora do canal A), 8 rodadas a
+// cada 3 s. O core da a nota de cada rede e o veredito (migra / fica /
+// depois / sem B) para router (na tomada) e para bateria (precisa de pai com
+// vaga). Grava redes.csv (1 linha por medicao) e redes_disp.csv (cada
+// dispositivo da rede A do comodo do ponto, pelo "[Comodo]" do devices.csv).
+enum RdState { RD_LIST, RD_CAP, RD_RES };
+static RdState g_rd = RD_LIST;
+static int g_rdSel = 0, g_rdPage = 0, g_rdSent = 0;
+static uint32_t g_rdT0 = 0;
+static String g_rdLoc;
+static zp_dual_res_t g_rdRes;
+struct RdLast { String loc; int sa, sb; String vr, ve; bool part; };
+static std::vector<RdLast> g_rdLast;   // ultima medicao valida por ponto (redes.csv)
+static const uint32_t RD_STEP_MS = 3000;
+
+static RdLast *rdFind(const String &loc) {
+  for (auto &r : g_rdLast) if (r.loc.equalsIgnoreCase(loc)) return &r;
+  return nullptr;
+}
+
+static void loadRedes() {
+  g_rdLast.clear();
+  if (!g_sdOk) return;
+  File f = SD.open("/zigbee/redes.csv");
+  if (!f) return;
+  String hdr = f.readStringUntil('\n');
+  int cLoc = colOf(hdr, "location"), cQ = colOf(hdr, "quality"), cA = colOf(hdr, "score_a"),
+      cB = colOf(hdr, "score_b"), cVr = colOf(hdr, "v_router"), cVe = colOf(hdr, "v_end");
+  if (cLoc < 0 || cA < 0 || cB < 0 || cVr < 0 || cVe < 0) { f.close(); return; }
+  char buf[400];
+  char *fl[60];
+  while (f.available()) {
+    int n = f.readBytesUntil('\n', buf, sizeof(buf) - 1);
+    buf[n] = 0;
+    if (n && buf[n - 1] == '\r') buf[n - 1] = 0;
+    int nf = splitCsv(buf, fl, 60);
+    if (nf <= cVe || nf <= cLoc) continue;
+    const char *q = cQ >= 0 && nf > cQ ? fl[cQ] : "";
+    if (!strcmp(q, "invalida")) continue;
+    RdLast *r = rdFind(fl[cLoc]);
+    if (!r) { g_rdLast.push_back({String(fl[cLoc]), 0, 0, "", "", false}); r = &g_rdLast.back(); }
+    r->sa = atoi(fl[cA]);
+    r->sb = atoi(fl[cB]);
+    r->vr = fl[cVr];
+    r->ve = fl[cVe];
+    r->part = !strcmp(q, "parcial");
+  }
+  f.close();
+}
+
+static uint16_t verdictColor(int v) {
+  return v == ZP_V_MIGRATE ? (uint16_t)TFT_GREEN : v == ZP_V_STAY ? (uint16_t)TFT_LIGHTGREY
+                           : v == ZP_V_LATER ? (uint16_t)TFT_YELLOW : (uint16_t)TFT_RED;
+}
+static uint16_t verdictColorS(const String &v) {
+  return v == "migra" ? (uint16_t)TFT_GREEN : v == "fica" ? (uint16_t)TFT_LIGHTGREY
+                      : v == "depois" ? (uint16_t)TFT_YELLOW : (uint16_t)TFT_RED;
+}
+
+static void rdOpen() {
+  loadPontos();
+  loadRedes();
+  g_rd = RD_LIST;
+}
+
+static void rdStart(const String &loc) {
+  if (g_transport == T_NONE || g_isRouter) { setStatus("precisa da sonda conectada"); return; }
+  if (verNum(g_probeVer) < 1100) { setStatus("sonda < 0.11: atualize o C6", 4000); return; }
+  if (g_ch2 < 11) { setStatus("rede B? s procura ou channel2= no config", 5000); return; }
+  g_rdLoc = loc;
+  zp_dual_start(&g_z, g_channel, g_pan, g_ch2, g_pan2);
+  g_rdT0 = millis();
+  g_rdSent = 0;
+  g_rdPage = 0;
+  g_rd = RD_CAP;
+  beep(1800, 80);
+}
+
+static void rdDispRow(const char *row, void *) {
+  appendLine("/zigbee/redes_disp.csv", ZP_REDES_DISP_HDR, String(row));
+}
+
+static void rdFinish() {
+  zp_dual_finish(&g_z, &g_rdRes);
+  if (!g_pan2Set && g_z.dual_pan[1] != 0xffff) g_pan2 = g_z.dual_pan[1];   // aprendeu a PAN de B
+  g_point++;
+  if (g_sdOk) {
+    if (!g_hostId.length()) {
+      uint8_t mac[6];
+      esp_read_mac(mac, ESP_MAC_WIFI_STA);
+      char b[24];
+      snprintf(b, sizeof(b), "cardputer-%02x%02x%02x", mac[3], mac[4], mac[5]);
+      g_hostId = b;
+    }
+    char cap[20], probe[12] = "";
+    snprintf(cap, sizeof(cap), "%08lx%08lx", (unsigned long)esp_random(), (unsigned long)esp_random());
+    if (g_transport == T_ENOW && g_c6macOk)
+      snprintf(probe, sizeof(probe), "%02x%02x%02x", g_c6mac[3], g_c6mac[4], g_c6mac[5]);
+    zp_meta_t m = {g_session, g_point, g_rdLoc.c_str(), millis(), g_baseline,
+                   g_transport == T_ENOW ? "enow" : "cabo", cap, g_hostId.c_str(), APP_VER, probe, ""};
+    char row[600];
+    zp_redes_csv(&g_z, &g_rdRes, &m, row, sizeof(row));
+    if (!appendLine("/zigbee/redes.csv", ZP_REDES_HDR, String(row)))
+      setStatus("ERRO gravando redes.csv (SD cheio/solto?)", 6000);
+    else if (g_rdRes.quality != ZP_Q_INVALID)
+      zp_redes_disp_csv(&g_z, &g_rdRes, &m, rdDispRow, nullptr);
+  }
+  loadRedes();
+  g_rd = RD_RES;
+  if (g_rdRes.v_router == ZP_V_MIGRATE) { beep(2400, 80); delay(90); beep(3000, 120); }
+  else beep(1500, 120);
+}
+
+static void redesTick() {
+  if (g_scr != SCR_REDES || g_rd != RD_CAP) return;
+  uint32_t el = millis() - g_rdT0;
+  if (g_rdSent < ZP_DUAL_ROUNDS && el >= g_rdSent * RD_STEP_MS + 500) {
+    char cmd[16];
+    snprintf(cmd, sizeof(cmd), "CMP %d %d", g_channel, g_ch2);
+    linkSend(cmd);
+    g_rdSent++;
+  }
+  uint32_t end = ZP_DUAL_ROUNDS * RD_STEP_MS;
+  if (el >= end && (g_z.dual_rounds >= ZP_DUAL_ROUNDS || el >= end + 4000)) rdFinish();
+}
+
+static void rdNetCol(int x, int k, const zp_dual_net_t &t) {
+  int y = 26;
+  canvas.setTextColor(k ? TFT_CYAN : TFT_ORANGE);
+  canvas.setCursor(x, y);
+  canvas.printf("%s ch%d %04x", k ? "B" : "A", g_z.dual_ch[k], g_z.dual_pan[k]);
+  y += 11;
+  canvas.setTextColor(scoreColor(t.score));
+  canvas.setCursor(x, y);
+  canvas.printf("nota %d %s", t.score, t.routers ? scoreText(t.score) : "-");
+  y += 10;
+  canvas.setTextColor(TFT_LIGHTGREY);
+  canvas.setCursor(x, y);
+  canvas.printf("routers %d (%d bons)", t.routers, t.good);
+  y += 10;
+  canvas.setCursor(x, y);
+  if (t.best > -127) {
+    char lb[24] = "";
+    for (int i = 0; i < g_z.ndr; i++)
+      if (g_z.dr[i].net == k && g_z.dr[i].src == t.best_src) {
+        char tmp[24];
+        snprintf(lb, sizeof(lb), "%s", zp_dual_label(&g_z, &g_z.dr[i], tmp));
+      }
+    canvas.setTextColor(rssiColor(t.best));
+    canvas.printf("%d %.12s", t.best, lb);
+  } else {
+    canvas.print("nada ouvido");
+  }
+  y += 10;
+  canvas.setTextColor(TFT_LIGHTGREY);
+  canvas.setCursor(x, y);
+  if (t.coord > -127) canvas.printf("coord %d", t.coord);
+  else canvas.print("coord -");
+  if (t.best_depth >= 0) canvas.printf(" prof %d", t.best_depth);
+  y += 10;
+  canvas.setCursor(x, y);
+  canvas.printf("vaga ED %d", t.edcap);
+  y += 10;
+  canvas.setCursor(x, y);
+  if (t.ed_n) {
+    canvas.setTextColor(t.interf >= 50 ? TFT_RED : t.interf >= 25 ? TFT_YELLOW : TFT_LIGHTGREY);
+    canvas.printf("energia %d %s", t.ed_p50, zp_interf_text(t.interf));
+  } else {
+    canvas.print("energia ?");
+  }
+}
+
+static void drawRedes() {
+  drawHeader("REDES A x B");
+  if (g_rd == RD_LIST) {
+    canvas.setTextColor(TFT_DARKGREY);
+    canvas.setCursor(3, 15);
+    if (g_ch2 >= 11) canvas.printf("A ch%d %04x  B ch%d %s", g_channel, g_pan, g_ch2,
+                                   g_pan2 != 0xffff ? String((unsigned)g_pan2, HEX).c_str() : "?");
+    else canvas.print("rede B desconhecida: s procura");
+    canvas.setCursor(168, 15);
+    canvas.print("A  B  rt");
+    if (g_rdSel >= (int)g_pt.size()) g_rdSel = std::max(0, (int)g_pt.size() - 1);
+    int first = std::max(0, std::min(g_rdSel - 3, (int)g_pt.size() - 9));
+    int y = 26;
+    for (int k = first; k < (int)g_pt.size() && y < 116; k++, y += 10) {
+      bool sel = k == g_rdSel;
+      if (sel) canvas.fillRect(0, y - 1, 240, 10, 0x2124);
+      canvas.setTextColor(sel ? TFT_CYAN : TFT_LIGHTGREY);
+      canvas.setCursor(3, y);
+      canvas.print(g_pt[k].loc.substring(0, 26));
+      RdLast *r = rdFind(g_pt[k].loc);
+      if (!r) continue;
+      canvas.setTextColor(scoreColor(r->sa));
+      canvas.setCursor(162, y);
+      canvas.printf("%3d", r->sa);
+      canvas.setTextColor(scoreColor(r->sb));
+      canvas.setCursor(182, y);
+      canvas.printf("%3d%s", r->sb, r->part ? "~" : "");
+      canvas.setTextColor(verdictColorS(r->vr));
+      canvas.setCursor(206, y);
+      canvas.print(r->vr.substring(0, 5));
+    }
+    if (g_pt.empty()) {
+      canvas.setTextColor(TFT_DARKGREY);
+      canvas.setCursor(3, 30);
+      canvas.print("nenhum ponto (points.txt)");
+    }
+    drawFooter("ENTER mede  s acha B  ` volta");
+    return;
+  }
+  if (g_rd == RD_CAP) {
+    uint32_t el = millis() - g_rdT0, tot = ZP_DUAL_ROUNDS * RD_STEP_MS;
+    canvas.setTextColor(TFT_WHITE);
+    canvas.setCursor(3, 18);
+    canvas.printf("%s", g_rdLoc.substring(0, 36).c_str());
+    canvas.setTextColor(TFT_LIGHTGREY);
+    canvas.setCursor(3, 32);
+    canvas.printf("comparando A ch%d x B ch%d", g_channel, g_ch2);
+    canvas.setCursor(3, 44);
+    canvas.printf("rodadas %d/%d", g_z.dual_rounds, ZP_DUAL_ROUNDS);
+    int na = 0, nb = 0;
+    for (int i = 0; i < g_z.ndr; i++) (g_z.dr[i].net ? nb : na)++;
+    canvas.setCursor(3, 56);
+    canvas.printf("routers ouvidos A %d  B %d", na, nb);
+    canvas.drawRect(3, 72, 234, 8, TFT_DARKGREY);
+    canvas.fillRect(4, 73, (232 * std::min(el, tot)) / tot, 6, UI_ACCENT);
+    canvas.setTextColor(TFT_DARKGREY);
+    canvas.setCursor(3, 88);
+    canvas.print("fique parado, Cardputer na altura");
+    canvas.setCursor(3, 98);
+    canvas.print("do dispositivo");
+    drawFooter("` cancela");
+    return;
+  }
+  const zp_dual_res_t &r = g_rdRes;
+  if (g_rdPage == 0) {
+    rdNetCol(3, 0, r.net[0]);
+    rdNetCol(122, 1, r.net[1]);
+    canvas.drawFastVLine(119, 24, 74, 0x2945);
+    canvas.setCursor(3, 100);
+    if (r.quality == ZP_Q_INVALID) {
+      canvas.setTextColor(TFT_RED);
+      canvas.printf("INVALIDA (%s): mede de novo", r.why);
+    } else {
+      canvas.setTextColor(verdictColor(r.v_router));
+      canvas.printf("router: %s", zp_verdict_text(r.v_router));
+      canvas.setTextColor(verdictColor(r.v_end));
+      canvas.printf("  bateria: %s", zp_verdict_text(r.v_end));
+      canvas.setTextColor(TFT_LIGHTGREY);
+      canvas.setCursor(3, 110);
+      canvas.printf("%s%s%s", r.vwhy, r.quality == ZP_Q_PARTIAL ? " ~" : "",
+                    r.a_thin && r.v_router == ZP_V_MIGRATE ? " | A fica fraca aqui" : "");
+    }
+    drawFooter("/ dispositivos e routers  ` volta");
+    return;
+  }
+  // pagina 2: dispositivos da rede A neste comodo + routers ouvidos
+  canvas.setTextColor(TFT_DARKGREY);
+  canvas.setCursor(3, 15);
+  canvas.print("dispositivos do comodo (rede A)");
+  int y = 25, nd = 0;
+  for (int i = 0; i < g_z.nreg && y < 70; i++) {
+    const zp_reg_t &d = g_reg[i];
+    if (d.net || d.type == 'C' || !zp_room_in_point(d.room, g_rdLoc.c_str())) continue;
+    int v = d.type == 'E' ? r.v_end : r.v_router;
+    canvas.setTextColor(TFT_LIGHTGREY);
+    canvas.setCursor(3, y);
+    canvas.printf("%c %.24s", d.type, d.label);
+    canvas.setTextColor(verdictColor(v));
+    canvas.setCursor(190, y);
+    canvas.print(zp_verdict_text(v));
+    y += 10;
+    nd++;
+  }
+  if (!nd) {
+    canvas.setTextColor(TFT_DARKGREY);
+    canvas.setCursor(3, y);
+    canvas.print("nenhum ([Comodo] no devices.csv)");
+    y += 10;
+  }
+  // routers ouvidos, mais fortes primeiro
+  int idx[ZP_DUAL_MAX], n = 0;
+  for (int i = 0; i < g_z.ndr; i++) if (g_z.dr[i].n) idx[n++] = i;
+  std::sort(idx, idx + n, [](int a, int b) {
+    return g_z.dr[a].sum / g_z.dr[a].n > g_z.dr[b].sum / g_z.dr[b].n;
+  });
+  y = std::max(y + 2, 74);
+  canvas.setTextColor(TFT_DARKGREY);
+  canvas.setCursor(3, y);
+  canvas.print("routers ouvidos (rede, RSSI, prof)");
+  y += 10;
+  for (int k = 0; k < n && y < 122; k++, y += 10) {
+    const zp_dual_r_t &d = g_z.dr[idx[k]];
+    char tmp[24];
+    int m = d.sum / d.n;
+    canvas.setTextColor(d.net ? TFT_CYAN : TFT_ORANGE);
+    canvas.setCursor(3, y);
+    canvas.print(d.net ? "B" : "A");
+    canvas.setTextColor(rssiColor(m));
+    canvas.setCursor(14, y);
+    canvas.printf("%4d", m);
+    canvas.setTextColor(TFT_LIGHTGREY);
+    canvas.setCursor(44, y);
+    canvas.printf("%.20s p%d%s", zp_dual_label(&g_z, &d, tmp), d.depth, d.edcap ? "" : " cheio");
+  }
+  drawFooter("/ volta ao resumo  ` lista");
+}
+
+static void redesKeys(Keyboard_Class::KeysState &ks) {
+  if (g_rd == RD_LIST) {
+    for (char c : ks.word) {
+      if (c == ';') g_rdSel = std::max(0, g_rdSel - 1);
+      else if (c == '.') g_rdSel = std::min(g_rdSel + 1, std::max(0, (int)g_pt.size() - 1));
+      else if (c == 's') {
+        if (g_transport == T_NONE || g_isRouter) { setStatus("precisa da sonda conectada"); return; }
+        runScan();
+        if (g_ch2 >= 11) setStatus(String("rede B: canal ") + g_ch2 + " PAN " + String((unsigned)g_pan2, HEX), 5000);
+        else setStatus("so achei uma rede (B ligada?)", 5000);
+      }
+    }
+    if ((ks.enter || std::find(ks.word.begin(), ks.word.end(), '/') != ks.word.end()) && !g_pt.empty())
+      rdStart(g_pt[g_rdSel].loc);
+    return;
+  }
+  if (g_rd == RD_RES) {
+    for (char c : ks.word) if (c == '/' || c == ',') g_rdPage ^= 1;
+    if (ks.enter) {   // proximo ponto
+      for (int i = 0; i < (int)g_pt.size(); i++)
+        if (g_pt[i].loc.equalsIgnoreCase(g_rdLoc)) {
+          g_rdSel = std::min(i + (g_rdRes.quality == ZP_Q_INVALID ? 0 : 1), (int)g_pt.size() - 1);
+          break;
+        }
+      g_rd = RD_LIST;
+    }
+  }
+}
+
 enum MenuId { MENU_MAIN, MENU_SYS };
 static MenuId g_menu = MENU_MAIN;
 static int g_menuSel[2] = {0, 0};
@@ -2482,6 +2848,7 @@ static void menuRows(std::vector<MenuRow> &r) {
     else r.push_back({'r', "Router", g_rtState, TFT_YELLOW});
     r.push_back({'i', "Interferencia", g_edLastP50 > -128 ? String("ED ") + g_edLastP50 + " dBm" : String("canais 11-26"),
                  TFT_LIGHTGREY});
+    r.push_back({'a', "Redes A x B", g_ch2 >= 11 ? String("B ch") + g_ch2 : String("B ?"), TFT_LIGHTGREY});
     bool newer = g_relOk && g_rel.version != APP_VER;
     r.push_back({'s', "Sistema", newer ? String("nova v") + g_rel.version : String("v" APP_VER),
                  newer ? (uint16_t)TFT_YELLOW : (uint16_t)TFT_DARKGREY});
@@ -2544,6 +2911,8 @@ static void drawIcon(char k, int cx, int cy, uint16_t c) {
       canvas.drawCircle(cx - 2, cy - 2, 4, c); canvas.drawLine(cx + 1, cy + 1, cx + 6, cy + 6, c);
       canvas.drawLine(cx + 2, cy + 1, cx + 6, cy + 5, c);
       break;
+    case 'a':   // duas redes: dois circulos
+      canvas.drawCircle(cx - 3, cy, 5, c); canvas.drawCircle(cx + 3, cy, 5, c); break;
     case 'x':   // reiniciar
       canvas.drawArc(cx, cy, 6, 5, 40, 320, c); canvas.fillTriangle(cx + 3, cy - 7, cx + 7, cy - 3, cx + 2, cy - 2, c); break;
   }
@@ -2587,7 +2956,7 @@ static void drawMenu() {
   if (g_menu == MENU_SYS && g_phaseConfirm && millis() - g_phaseConfirmT < 3000)
     drawFooter(g_baseline ? "ENTER de novo: mudar para DEPOIS" : "ENTER de novo: voltar p/ BASELINE");
   else
-    drawFooter(g_menu == MENU_MAIN ? "; . escolhe  ENTER abre  1-5 atalho" : "; . escolhe  ENTER abre  ` volta");
+    drawFooter(g_menu == MENU_MAIN ? "; . escolhe  ENTER abre  1-6 atalho" : "; . escolhe  ENTER abre  ` volta");
 }
 
 static void menuOpen(int i) {
@@ -2598,7 +2967,8 @@ static void menuOpen(int i) {
       case 1: g_scr = SCR_LIVE; break;
       case 2: g_scr = SCR_ROUTER; if (g_isRouter) linkSend("NBR"); break;
       case 3: g_scr = SCR_SURVEY; break;
-      case 4: g_menu = MENU_SYS; break;
+      case 4: g_scr = SCR_REDES; rdOpen(); break;
+      case 5: g_menu = MENU_SYS; break;
     }
     return;
   }
@@ -2665,6 +3035,10 @@ static void goBack() {
       break;
     case SCR_SIST:
       if (g_si != SI_MENU) { g_si = SI_MENU; return; }
+      break;
+    case SCR_REDES:
+      if (g_rd == RD_CAP) { g_z.dual = false; g_rd = RD_LIST; setStatus("cancelado"); return; }
+      if (g_rd == RD_RES) { g_rd = RD_LIST; return; }
       break;
     default:
       break;
@@ -2740,6 +3114,7 @@ static void handleKeys() {
     return;
   }
   if (g_scr == SCR_SIST) { sistKeys(ks); return; }
+  if (g_scr == SCR_REDES) { redesKeys(ks); return; }
   if (g_scr == SCR_ROUTER) { routerKeys(ks); return; }
   if (g_scr == SCR_PONTOS) {
     for (char c : ks.word) {
@@ -2856,6 +3231,7 @@ void loop() {
   pollLink();
   handleKeys();
   walkTick();
+  redesTick();
   wifiMonTick();
   enowCmdTick();
   enowLinkTick();
@@ -2875,6 +3251,7 @@ void loop() {
     else if (g_scr == SCR_SIST) drawSist();
     else if (g_scr == SCR_ROUTER) drawRouter();
     else if (g_scr == SCR_MENU) drawMenu();
+    else if (g_scr == SCR_REDES) drawRedes();
     else drawLink();
     canvas.pushSprite(0, 0);
   }

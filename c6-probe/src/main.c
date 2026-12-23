@@ -108,7 +108,7 @@
 #include "soc/soc.h"
 #include "soc/lp_aon_reg.h"
 
-#define FW_VER      "0.10.0"
+#define FW_VER      "0.11.0"
 #define LINK_UART   UART_NUM_1
 #define LINK_TX     16      /* XIAO D6 */
 #define LINK_RX     17      /* XIAO D7 */
@@ -134,6 +134,7 @@ static volatile bool     s_ed_done;
 static volatile int8_t   s_ed_val;
 static volatile bool     s_busy;     /* durante survey/ED */
 static volatile bool     s_scanning; /* durante SCAN: so beacons */
+static volatile bool     s_cmp;      /* durante CMP (v0.11): so beacons, linha K */
 static volatile uint32_t s_air_win;  /* us de ar no ultimo segundo */
 static bool s_echo;
 static bool s_usb_ok;      /* driver do USB-Serial-JTAG instalado */
@@ -414,7 +415,7 @@ static void process_frame(const rx_item_t *it)
        (o airtime ja foi somado acima). */
     if (((fcf >> 12) & 3) >= 2 || (fcf & (1 << 3)) || (fcf & (1 << 9))) { s_undec++; return; }
     if (fcf & (1 << 8)) i = 2;                  /* sem numero de sequencia */
-    if (s_scanning && ftype != 0) return;
+    if ((s_scanning || s_cmp) && ftype != 0) return;
 
     int dpan = -1, span = -1;
     int dst = -1, src = -1;
@@ -450,6 +451,12 @@ static void process_frame(const rx_item_t *it)
         uint64_t ext = 0;
         if (proto == 0 && i + 11 <= n) ext = rd64(p + i + 3);
         if (s_scanning) { scan_add(it->ch, pan & 0xffff, ext, it->rssi); return; }
+        if (s_cmp) {   /* v0.11: cabo e ESP-NOW (poucas linhas: so beacons) */
+            if (src >= 0)
+                outf("K,%u,%04x,%04x,%d,%u,%d,%d,%d", it->ch, pan & 0xffff, src & 0xffff, it->rssi, it->lqi,
+                     (b2 >> 3) & 0xf, (b2 >> 2) & 1, (b2 >> 7) & 1);
+            return;
+        }
         outf_frame("B,%u,%d,%u,%04x,%04x,%d,%d,%d,%016" PRIx64 ",%u",
                    it->ch, it->rssi, it->lqi, pan & 0xffff, src & 0xffff,
                    (b2 >> 2) & 1, (b2 >> 3) & 0xf, (b2 >> 7) & 1, ext, it->len);
@@ -534,7 +541,7 @@ static void do_survey(void)
 static int cmp_i8(const void *a, const void *b) { return *(const int8_t *)a - *(const int8_t *)b; }
 
 /* energia no canal atual: n amostras de ~4 ms. Pausa a escuta por ~n*5 ms */
-static void do_ed(int n)
+static void ed_on(int ch, int n)
 {
     if (n < 4) n = 4;
     if (n > 100) n = 100;
@@ -552,14 +559,40 @@ static void do_ed(int n)
             if (s_ed_val >= -82) busy++;
         }
     }
-    radio_listen(s_ch);
     s_busy = false;
-    if (!k) { outf("I,%u,0,,,,,", s_ch); return; }
+    if (!k) { outf("I,%u,0,,,,,", ch); return; }
     qsort(v, k, 1, cmp_i8);
-    outf("I,%u,%d,%d,%d,%d,%d,%d", s_ch, k, sum / k, v[k / 2], v[(k * 9) / 10], v[k - 1], busy * 100 / k);
+    outf("I,%u,%d,%d,%d,%d,%d,%d", ch, k, sum / k, v[k / 2], v[(k * 9) / 10], v[k - 1], busy * 100 / k);
+}
+
+static void do_ed(int n)
+{
+    ed_on(s_ch, n);
+    radio_listen(s_ch);
 }
 
 static void send_beacon_request(void);
+/* v0.11, Redes A x B: em cada um dos dois canais, beacon request + 350 ms
+   (linhas K, uma por beacon: K,ch,pan,src,rssi,lqi,depth,rcap,edcap) e ED de
+   40 amostras (linha I com o canal). ~1,2 s fora do canal; volta ao s_ch. */
+static void do_cmp(int a, int b)
+{
+    int chs[2] = {a, b};
+    outf("S,cmp_begin");
+    for (int k = 0; k < 2; k++) {
+        radio_listen(chs[k]);
+        vTaskDelay(pdMS_TO_TICKS(5));
+        s_cmp = true;
+        send_beacon_request();
+        vTaskDelay(pdMS_TO_TICKS(350));
+        vTaskDelay(pdMS_TO_TICKS(30));   /* rx_task termina a fila */
+        s_cmp = false;
+        ed_on(chs[k], 40);
+    }
+    radio_listen(s_ch);
+    outf("S,cmp_end");
+}
+
 /* procura redes: beacon request em cada canal e escuta 300 ms */
 static void do_scan(void)
 {
@@ -862,7 +895,7 @@ static void led_task(void *arg)
         int64_t ms = now / 1000;
         bool on;
         if (!s_led_en) on = false;
-        else if (s_busy || s_scanning) on = (ms % 100) < 50;
+        else if (s_busy || s_scanning || s_cmp) on = (ms % 100) < 50;
         else if (s_enow_err) on = led_blinks(ms, 5);
         else if (now - s_last_frame > 5000000) on = (ms % 2000) < 1000;
         else if (now - s_last_uart_cmd < 10000000) on = now - s_last_frame > 15000;
@@ -956,6 +989,10 @@ static void handle_cmd(char *line)
         do_survey();
     } else if (!strcmp(line, "SCAN")) {
         do_scan();
+    } else if (!strncmp(line, "CMP ", 4)) {
+        int a = 0, b = 0;
+        if (sscanf(line + 4, "%d %d", &a, &b) != 2 || a < 11 || a > 26 || b < 11 || b > 26) outf("ERR,CMP canais");
+        else do_cmp(a, b);
     } else if (!strcmp(line, "ED") || !strncmp(line, "ED ", 3)) {
         do_ed(line[2] ? atoi(line + 3) : 40);
     } else if (!strcmp(line, "BEACON")) {

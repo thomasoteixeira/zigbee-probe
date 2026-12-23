@@ -116,7 +116,7 @@ No boot, o Cardputer acha o canal sozinho: manda beacon request de 11 a 26 e fic
 
 ## Uso
 
-Menu em lista (v0.7): `;` e `.` escolhem, **ENTER** (ou `/`) abre, números `1`–`5` abrem direto. **`` ` `` (ESC)**, **DEL** ou **TAB** voltam um nível. No topo, sempre: canal, link com o C6 (bolinha verde/vermelha, `cabo` ou `EN13`), SD e bateria.
+Menu em lista (v0.7): `;` e `.` escolhem, **ENTER** (ou `/`) abre, números `1`–`6` abrem direto. **`` ` `` (ESC)**, **DEL** ou **TAB** voltam um nível. No topo, sempre: canal, link com o C6 (bolinha verde/vermelha, `cabo` ou `EN13`), SD e bateria.
 
 1. **Medir ponto** — lista dos pontos com a nota **antes** (baseline) e **depois** e a diferença; embaixo, interferência e % dos mmWave antes → depois. ENTER mede o ponto escolhido (30 s parado); `n` mede um ponto novo (digite o nome; a lista filtra). Cada medição dá:
    - **nota de cobertura** (routers ouvidos, abaixo);
@@ -126,7 +126,8 @@ Menu em lista (v0.7): `;` e `.` escolhem, **ENTER** (ou `/`) abre, números `1`�
 2. **Ao vivo** — quem está sendo ouvido, por RSSI. `R` router, `E` end device, `C` coordenador; `ar` = % do tempo com o canal ocupado; à direita, Wi-Fi sobreposto. `b` beacon, `l` log bruto, `r` zera, `w` monitor Wi-Fi.
 3. **Router** — ZigRouter pelo cabo (acima).
 4. **Interferência** — energia nos canais Zigbee 11–26 (C6) + APs Wi-Fi por canal.
-5. **Sistema** — Atualizar / gravar C6 (tela de atualização acima) · Link e teste A/B · Monitor Wi-Fi · Log bruto · **Fase** (BASELINE ↔ DEPOIS, ENTER duas vezes) · Procurar rede · Reiniciar.
+5. **Redes A × B** (v0.11) — compara, em cada ponto, a rede atual (A) com a rede nova do 2º coordenador (B), abaixo.
+6. **Sistema** — Atualizar / gravar C6 (tela de atualização acima) · Link e teste A/B · Monitor Wi-Fi · Log bruto · **Fase** (BASELINE ↔ DEPOIS, ENTER duas vezes) · Procurar rede · Reiniciar.
 
 ### Roteiro sugerido
 
@@ -142,6 +143,25 @@ Menu em lista (v0.7): `;` e `.` escolhem, **ENTER** (ou `/`) abre, números `1`�
 
 Para escolher onde instalar um router novo: o ponto bom é **antes** do buraco, com nota ≥ 60 e pelo menos 2 routers ≥ −80 dBm.
 
+### Redes A × B (v0.11)
+
+Para dividir a rede com um 2º coordenador (rede B) e decidir quem migra. Em cada ponto, parado na altura do dispositivo:
+
+- ENTER mede (~25 s). A sonda faz 8 rodadas de `CMP a b`: em cada canal, beacon request (todo router e o coordenador respondem, com profundidade e vaga para filhos) e 40 leituras de energia. Fica ~1,2 s fora do canal A por rodada.
+- Resultado lado a lado: nota de cada rede (mesma regra 60 + 40 do ponto; −5 por salto além de 2, máx −15; −5/−10 com energia média/alta), routers ouvidos e bons (≥ −80 dBm), melhor router, coordenador, vagas para end device, energia.
+- Veredito para **router** (na tomada) e para **bateria**:
+  - **migra**: B ≥ A + 15, ou A < 50 e B ≥ 50;
+  - **fica**: A ≥ 50;
+  - **depois**: as duas fracas, ou (bateria) nenhum router de B ≥ −85 dBm com vaga para filho;
+  - **sem B**: a rede B não responde aqui.
+- "A fica fraca aqui": nesse ponto sobra no máximo 1 router bom de A; migrar os routers dali enfraquece quem fica.
+- `/` mostra os dispositivos da rede A do cômodo (pelo `[Cômodo]` do nome no `devices.csv`) com o veredito e todos os routers ouvidos (A/B, RSSI, profundidade, "cheio" = sem vaga).
+- Sem ZigRouter, a rede B cresce com quem migra: comece pelos **routers** perto do coordenador B que deram "migra", meça de novo e avance. Bateria só depois que houver router de B com vaga por perto.
+- Rede B: `pan2=` e `channel2=` no `config.txt`, ou `s` na tela (SCAN; fica com a outra rede que mais respondeu). Opcional: `devices_b.csv` (mesmo formato, gerado do Z2M da rede B) dá nome aos routers de B.
+- Precisa da sonda ≥ 0.11. Pelo cabo é melhor: o ESP-NOW fica no Wi-Fi 13, que encosta nos canais Zigbee 22–26.
+
+Canal da rede B: use a tela **Interferência** na lavanderia (energia em 11–26 e Wi-Fi por canal). Pelo UniFi (23/12/2026): 5 APs no Wi-Fi 1 e 2 no 6, nenhum no 11; a vizinhança tem bastante coisa no 11.
+
 ## Arquivos gerados no SD (`/zigbee`)
 
 - `walk_summary.csv`: uma linha por ponto: fase, transporte, nota, routers, melhor link, coordenador, quadros/s, % de ar, % do tráfego gerado pelos mmWave, energia no canal (mediana, máximo, % ocupado), Wi-Fi e interferência. Se o arquivo for da v0.3 (outro cabeçalho), ele vira `walk_summary_old1.csv`.
@@ -151,6 +171,8 @@ Para escolher onde instalar um router novo: o ponto bom é **antes** do buraco, 
 - `survey.csv`: energia por canal + APs Wi-Fi sobrepostos.
 - `raw_<sessão>.csv`: log bruto do C6 (opcional, tecla `l`).
 - `ab_test.csv`: resultados do teste A/B.
+- `redes.csv` (v0.11): uma linha por medição Redes A × B: canais/PANs, rodadas, qualidade, nota e detalhes de cada rede, vereditos (router, bateria) e motivo.
+- `redes_disp.csv` (v0.11): cada dispositivo da rede A do cômodo do ponto, com o veredito.
 
 ## Protocolo C6 → Cardputer (texto; cabo 460800 8N1 ou ESP-NOW)
 
@@ -169,8 +191,9 @@ O,ch,nwksrc,pan,n                                                    (só ESP-NO
 E,ch,avg,max
 I,ch,n,avg,p50,p90,max,busy%
 P,ch,pan,extpan,n,rssi_max
-S,begin|end|scan_begin|scan_end
+K,ch,pan,src,rssi,lqi,depth,rcap,edcap                               (só durante CMP, cabo e ESP-NOW)
+S,begin|end|scan_begin|scan_end|cmp_begin|cmp_end
 ```
-Comandos: `CH n`, `SURVEY`, `SCAN`, `ED [n]`, `BEACON`, `ANT INT|EXT`, `ECHO 0|1`, `ENOW ON|OFF`, `ENOW WIN i j`, `WCH n`, `LED 0|1`, `KA`, `PING`.
+Comandos: `CH n`, `SURVEY`, `SCAN`, `CMP a b` (v0.11: beacon request + ED 40 em cada um dos dois canais, volta ao canal atual), `ED [n]`, `BEACON`, `ANT INT|EXT`, `ECHO 0|1`, `ENOW ON|OFF`, `ENOW WIN i j`, `WCH n`, `LED 0|1`, `KA`, `PING`.
 
 Pacotes ESP-NOW `ZF2`: `L`+seq16+linhas (C6→Cardputer), `C`+seq8+comando, `A`+seq8 (confirmação). Desde a v0.9.6 a sonda obedece a um controlador por vez (Cardputer **ou** Dial): o outro recebe `Y`+seq8 ("ocupada"); o dono perde a vez com 12 s sem KA. Cardputer e Dial ficam com a sonda que ouviram primeiro.
