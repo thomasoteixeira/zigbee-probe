@@ -45,7 +45,7 @@
 #include <esp_mac.h>
 #include "zp_core.h"   // core comum com o Dial (core/ deste repo)
 
-#define APP_VER "0.11.0"
+#define APP_VER "0.11.1"
 
 // ---------------------------------------------------------------- config
 // Analise (linhas da sonda, quem foi ouvido, ponto, nota, CSV) no core comum
@@ -1896,33 +1896,63 @@ static void drawProgress(const char *stage, uint32_t done, uint32_t total) {
   else canvas.print(stage);
   canvas.drawRect(10, 62, 220, 10, TFT_DARKGREY);
   if (total) canvas.fillRect(11, 63, (uint32_t)(218ULL * std::min(done, total) / total), 8, TFT_CYAN);
+  // velocidade (media dos ultimos ~2 s) e sinal do Wi-Fi
+  static uint32_t spT = 0, spD = 0, spKbs = 0;
+  if (!strcmp(stage, "baixando")) {
+    if (done < spD || millis() - spT > 5000) { spT = millis(); spD = done; spKbs = 0; }
+    else if (millis() - spT >= 2000) { spKbs = (done - spD) / (millis() - spT); spT = millis(); spD = done; }
+  } else {
+    spT = 0;
+  }
+  canvas.setTextColor(TFT_LIGHTGREY);
+  canvas.setCursor(3, 76);
+  if (WiFi.status() == WL_CONNECTED) {
+    int rs = WiFi.RSSI();
+    canvas.printf("Wi-Fi %d dBm%s", rs, rs < -75 ? " (fraco)" : "");
+    if (spKbs) canvas.printf("  %lu KB/s", (unsigned long)spKbs);
+    if (g_relOk && g_rel.from.length()) canvas.printf("  %s", g_rel.from.c_str());
+  }
   canvas.setTextColor(TFT_DARKGREY);
-  canvas.setCursor(3, 84);
+  canvas.setCursor(3, 90);
   canvas.print(ghupdate::cancel ? "cancelando..." : "nao desligue nada   DEL cancela");
   canvas.pushSprite(0, 0);
 }
 
 // Wi-Fi do roteador: o monitor e o ESP-NOW param enquanto estiver conectado
+// v0.11.1: o ESP-NOW e o monitor param durante a internet (memoria para o TLS
+// e o radio livre para o AP); 2 tentativas de associar; Wi-Fi sem economia.
+static bool g_enowPaused = false;
+static void wifiRelease();
 static bool wifiConnect() {
   if (!g_wSsid.length()) { siMsg("configure a rede (n)", TFT_ORANGE); return false; }
   wifiMonStop();
+  g_enowPaused = g_enowOn;
+  if (g_enowOn) enowStop();
   WiFi.mode(WIFI_STA);
-  WiFi.begin(g_wSsid.c_str(), g_wPass.c_str());
-  uint32_t t0 = millis();
-  while (WiFi.status() != WL_CONNECTED && millis() - t0 < 15000 && !ghupdate::cancel) {
-    drawProgress("conectando no Wi-Fi", millis() - t0, 15000);
-    delay(100);
+  WiFi.setAutoReconnect(true);
+  for (int k = 0; k < 2 && WiFi.status() != WL_CONNECTED && !ghupdate::cancel; k++) {
+    if (k) { WiFi.disconnect(); delay(500); }
+    WiFi.begin(g_wSsid.c_str(), g_wPass.c_str());
+    uint32_t t0 = millis();
+    while (WiFi.status() != WL_CONNECTED && millis() - t0 < 15000 && !ghupdate::cancel) {
+      drawProgress(k ? "conectando no Wi-Fi (2a vez)" : "conectando no Wi-Fi", millis() - t0, 15000);
+      delay(100);
+    }
   }
   if (WiFi.status() != WL_CONNECTED) {
-    siMsg("nao conectou em " + g_wSsid, TFT_RED);
-    WiFi.disconnect();
+    int st = WiFi.status();
+    siMsg("nao conectou em " + g_wSsid + (st == WL_NO_SSID_AVAIL ? " (rede nao achada)" :
+                                          st == WL_CONNECT_FAILED ? " (senha?)" : ""), TFT_RED);
+    wifiRelease();
     return false;
   }
+  WiFi.setSleep(false);
   return true;
 }
 static void wifiRelease() {
   WiFi.disconnect();
-  if (g_enowOn) enowSetCh(g_enowCh);
+  if (g_enowPaused) { g_enowPaused = false; enowStart(g_enowCh); }
+  else if (g_enowOn) enowSetCh(g_enowCh);
   if (!g_noProbe) wifiMonStart();
 }
 
@@ -1930,7 +1960,7 @@ static bool checkUpdateConnected() {
   drawProgress("consultando o GitHub", 0, 1);
   String err;
   g_relOk = ghupdate::fetchLatest(g_rel, err);
-  if (!g_relOk) siMsg("GitHub: " + err, TFT_RED);
+  if (!g_relOk) siMsg("GitHub: " + err + " (Wi-Fi " + WiFi.RSSI() + " dBm)", TFT_RED);
   return g_relOk;
 }
 
@@ -1948,10 +1978,6 @@ static void checkUpdate() {
 
 // baixa os arquivos que faltam ou mudaram (o que ja esta no SD com o hash certo fica)
 static bool fetchFiles(bool card, String &err) {
-  const ghupdate::Asset *sums = ghupdate::findAsset(g_rel, "SHA256SUMS.txt");
-  if (!sums) { err = "release sem SHA256SUMS.txt"; return false; }
-  String sumsTxt;
-  if (!ghupdate::fetchText(sums->url, sumsTxt, err)) { err = "SHA256SUMS: " + err; return false; }
   SD.mkdir("/firmwares");
   SD.mkdir("/zigbee/c6");
   struct Item { const char *asset; const char *path; const char *title; } items[] = {
@@ -1963,12 +1989,12 @@ static bool fetchFiles(bool card, String &err) {
   for (auto &it : items) {
     if (!card && it.path == CARD_FILE) continue;
     const ghupdate::Asset *a = ghupdate::findAsset(g_rel, it.asset);
-    String want = ghupdate::sumFor(sumsTxt, it.asset);
-    if (!a || !want.length()) { err = String(it.title) + ": falta na release"; return false; }
+    if (!a || !a->sha.length()) { err = String(it.title) + ": falta na release"; return false; }
+    const String &want = a->sha;
     g_progTitle = it.title;
     if (SD.exists(it.path) && ghupdate::fileSha(it.path, drawProgress) == want) continue;   // ja baixado
     String e;
-    if (!ghupdate::download(*a, it.path, want, drawProgress, e)) { err = String(it.title) + ": " + e; return false; }
+    if (!ghupdate::download(*a, it.path, drawProgress, e)) { err = String(it.title) + ": " + e; return false; }
   }
   return true;
 }

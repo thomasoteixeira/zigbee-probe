@@ -69,7 +69,7 @@ O comando `LED 0` apaga o LED.
 Se o C6 ainda não tem firmware (ou está desligado), aperte qualquer tecla na tela "Procurando ZigProbe" para ir direto à tela de atualização.
 
 - `n` escolhe a rede Wi-Fi e pede a senha (fica em `/zigbee/wifi.txt`, só no SD).
-- `u` consulta a última release no GitHub; `d` baixa tudo e confere o SHA-256 de cada arquivo com o `SHA256SUMS.txt` da release (o TLS não valida certificado; quem garante o arquivo é o hash):
+- `u` consulta a última versão; ENTER baixa e confere o SHA-256 de cada arquivo (o TLS não valida certificado; quem garante o arquivo é o hash). Desde a v0.11.1 o Cardputer não usa mais a API do GitHub: lê um `manifest.txt` pequeno (versão, SHA-256 e tamanho de cada arquivo) e baixa do `raw.githubusercontent.com` (branch `builds`, pasta `v<versão>/`); se falhar, tenta o download da release. Cada arquivo tem 6 tentativas, retomando de onde parou, e o Wi-Fi reconecta sozinho se cair. A tela mostra o sinal do Wi-Fi e a velocidade:
   - Cardputer → `/firmwares/zigbee-field-v<versão>.bin`. ENTER reinicia; instale esse arquivo pelo Launcher.
   - C6 → `/zigbee/c6/zigprobe-completo-0x0.bin` e `/zigbee/c6/zigrouter-0x1A0000.bin`.
 - `c` grava a sonda no C6 **pelo cabo** (D6/D7/GND; leva ~40 s). Se o C6 já roda v0.5 e responde, ele entra sozinho no modo de gravação (comando `DL`). Na 1ª vez, ou se não responder: segure BOOT no C6, aperte e solte RESET, solte BOOT, e então ENTER. DEL cancela a procura.

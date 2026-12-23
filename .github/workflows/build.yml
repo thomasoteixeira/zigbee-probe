@@ -150,6 +150,15 @@ jobs:
           cp z2m/zigrouter.mjs dist/
           (cd pkg && zip -qr ../dist/zigbee-field-v$V.zip zigbee-field-v$V)
           (cd dist && sha256sum *.bin *.ota > SHA256SUMS.txt)
+          # v0.11.1: manifest do Cardputer (sem API do GitHub): versao + sha256 + tamanho
+          {
+            echo "zigbee-field 1"
+            echo "version $V"
+            echo "tag zigbee-field-v$V"
+            echo "dir v$V"
+            for f in dist/*.bin; do echo "file $(sha256sum "$f" | cut -c1-64) $(stat -c%s "$f") $(basename "$f")"; done
+          } > dist/manifest.txt
+          cat dist/manifest.txt
           ls -la dist
 
       - uses: actions/upload-artifact@v4
@@ -166,15 +175,17 @@ jobs:
             gh release upload "$TAG" dist/* --clobber
           else
             gh release create "$TAG" dist/* --title "Zigbee Field v${VERSION}" \
-              --notes "Build ${GITHUB_SHA::7} (run ${GITHUB_RUN_NUMBER}). CARDPUTER-zigbee-field-completo-esptool-0x0.bin: grave 1 vez pelo Chrome/esptool em 0x0 (substitui o Launcher) e dai em diante o Cardputer se atualiza sozinho (Sistema > Atualizar, ENTER). CARDPUTER-zigbee-field.bin: app para o Launcher. C6-zigprobe-*.bin: grave no XIAO C6 pelo Mac (esptool-js, 0x0) ou pelo Cardputer (tela SIST). C6-zigrouter-final-0x0.bin: router para instalar (so o router; atualiza depois pelo OTA do Z2M). C6-zigrouter-completo-0x0.bin: C6 de bancada (router + sonda no outro slot). ZigRouter-x.y.z.ota e zigrouter-ota-index.json: OTA pelo Z2M (ota.zigbee_ota_override_index_location = .../releases/latest/download/zigrouter-ota-index.json). C6-zigrouter-0x1A0000.bin: so o app do router (o Cardputer grava pela SIST). Desde a v0.9.11 o ENTER da tela Atualizar baixa, grava o C6 (sonda + router juntos) e o proprio Cardputer. v0.11: menu Redes A x B (compara a rede atual com a do 2o coordenador em cada ponto; precisa da sonda 0.11)."
+              --notes "Build ${GITHUB_SHA::7} (run ${GITHUB_RUN_NUMBER}). CARDPUTER-zigbee-field-completo-esptool-0x0.bin: grave 1 vez pelo Chrome/esptool em 0x0 (substitui o Launcher) e dai em diante o Cardputer se atualiza sozinho (Sistema > Atualizar, ENTER). CARDPUTER-zigbee-field.bin: app para o Launcher. C6-zigprobe-*.bin: grave no XIAO C6 pelo Mac (esptool-js, 0x0) ou pelo Cardputer (tela SIST). C6-zigrouter-final-0x0.bin: router para instalar (so o router; atualiza depois pelo OTA do Z2M). C6-zigrouter-completo-0x0.bin: C6 de bancada (router + sonda no outro slot). ZigRouter-x.y.z.ota e zigrouter-ota-index.json: OTA pelo Z2M (ota.zigbee_ota_override_index_location = .../releases/latest/download/zigrouter-ota-index.json). C6-zigrouter-0x1A0000.bin: so o app do router (o Cardputer grava pela SIST). Desde a v0.9.11 o ENTER da tela Atualizar baixa, grava o C6 (sonda + router juntos) e o proprio Cardputer. v0.11: menu Redes A x B (compara a rede atual com a do 2o coordenador em cada ponto; precisa da sonda 0.11). v0.11.1: o Cardputer baixa pelo manifest.txt + raw.githubusercontent.com (sem a API do GitHub)."
           fi
 
       - name: Guarda binarios no branch builds (para analise)
         run: |
           set -e
-          mkdir -p /tmp/b && cp dist/*.bin dist/SHA256SUMS.txt /tmp/b/
-          cp cardputer/.pio/build/cardputer_adv/firmware.bin /tmp/b/cardputer-app-only.bin
-          python -m esptool image-info /tmp/b/cardputer-app-only.bin > /tmp/b/image-info.txt 2>&1 || true
+          # v0.11.1: binarios em v<versao>/ (o Cardputer baixa daqui pelo raw.githubusercontent.com)
+          # e manifest.txt na raiz; pasta por versao = o cache do raw nunca mistura versoes
+          mkdir -p /tmp/b/v$VERSION && cp dist/*.bin dist/SHA256SUMS.txt /tmp/b/v$VERSION/
+          cp dist/manifest.txt /tmp/b/manifest.txt
+          python -m esptool image-info dist/CARDPUTER-zigbee-field.bin > /tmp/b/image-info.txt 2>&1 || true
           cd /tmp/b && git init -q -b builds && git add -A
           git -c user.name=ci -c user.email=ci@users.noreply.github.com commit -qm "build ${GITHUB_RUN_NUMBER} ${GITHUB_SHA::7}"
           git push -f "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}" builds
