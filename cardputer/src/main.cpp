@@ -45,7 +45,7 @@
 #include <esp_mac.h>
 #include "zp_core.h"   // core comum com o Dial (core/ deste repo)
 
-#define APP_VER "0.11.1"
+#define APP_VER "0.11.2"
 
 // ---------------------------------------------------------------- config
 // Analise (linhas da sonda, quem foi ouvido, ponto, nota, CSV) no core comum
@@ -1876,12 +1876,49 @@ static String c6ProbeVer() { return g_isRouter ? String("") : g_probeVer; }
 // barra de progresso desenhada direto (as operacoes bloqueiam o loop); DEL cancela
 static const char *g_progTitle = "";
 static String g_progStep = "";
+// v0.11.2: durante a internet o sprite da tela (240x135x2 = 63 KB, o maior
+// bloco do heap) e liberado para o TLS; o progresso vai direto no display.
+static bool g_netMode = false, g_netFresh = false;
+static void drawProgressDirect(const char *stage, uint32_t done, uint32_t total) {
+  auto &d = M5.Display;
+  if (g_netFresh) { d.fillScreen(TFT_BLACK); g_netFresh = false; }
+  d.setTextSize(1);
+  d.setTextColor(UI_ACCENT, UI_BAR);
+  d.fillRect(0, 0, 240, 13, UI_BAR);
+  d.setCursor(4, 3);
+  d.print("ATUALIZAR");
+  d.setTextColor(TFT_YELLOW, TFT_BLACK);
+  d.fillRect(0, 16, 240, 40, TFT_BLACK);
+  d.setCursor(3, 18);
+  d.print(g_progStep);
+  d.setTextColor(TFT_WHITE, TFT_BLACK);
+  d.setCursor(3, 32);
+  d.print(g_progTitle);
+  d.setTextColor(TFT_CYAN, TFT_BLACK);
+  d.setCursor(3, 46);
+  if (total > 4096) d.printf("%s  %lu / %lu KB", stage, (unsigned long)(done / 1024), (unsigned long)(total / 1024));
+  else d.print(stage);
+  d.drawRect(10, 62, 220, 10, TFT_DARKGREY);
+  uint32_t w = total ? (uint32_t)(218ULL * std::min(done, total) / total) : 0;
+  d.fillRect(11, 63, w, 8, TFT_CYAN);
+  d.fillRect(11 + w, 63, 218 - w, 8, TFT_BLACK);
+  d.fillRect(0, 76, 240, 24, TFT_BLACK);
+  d.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
+  d.setCursor(3, 76);
+  if (WiFi.status() == WL_CONNECTED) d.printf("Wi-Fi %d dBm  ", (int)WiFi.RSSI());
+  d.print(ghupdate::memStr());
+  d.setTextColor(TFT_DARKGREY, TFT_BLACK);
+  d.setCursor(3, 90);
+  d.print(ghupdate::cancel ? "cancelando...                 " : "nao desligue nada   DEL cancela");
+}
+
 static void drawProgress(const char *stage, uint32_t done, uint32_t total) {
   static uint32_t lastDraw = 0;
   if (done < total && millis() - lastDraw < 150) return;
   lastDraw = millis();
   M5Cardputer.update();
   if (M5Cardputer.Keyboard.isPressed() && M5Cardputer.Keyboard.keysState().del) ghupdate::cancel = true;
+  if (g_netMode) { drawProgressDirect(stage, done, total); return; }
   canvas.fillSprite(TFT_BLACK);
   drawHeader("ATUALIZAR");
   canvas.setTextColor(TFT_YELLOW);
@@ -1923,9 +1960,26 @@ static void drawProgress(const char *stage, uint32_t done, uint32_t total) {
 // e o radio livre para o AP); 2 tentativas de associar; Wi-Fi sem economia.
 static bool g_enowPaused = false;
 static void wifiRelease();
+static void netEnter() {
+  if (g_netMode) return;
+  canvas.deleteSprite();
+  g_netMode = true;
+  g_netFresh = true;
+}
+static void netLeave() {
+  if (!g_netMode) return;
+  g_netMode = false;
+  canvas.setColorDepth(16);
+  if (!canvas.createSprite(240, 135)) {   // heap picado: 8 bits (32 KB) ainda funciona
+    canvas.setColorDepth(8);
+    canvas.createSprite(240, 135);
+  }
+  canvas.setTextSize(1);
+}
 static bool wifiConnect() {
   if (!g_wSsid.length()) { siMsg("configure a rede (n)", TFT_ORANGE); return false; }
   wifiMonStop();
+  netEnter();
   g_enowPaused = g_enowOn;
   if (g_enowOn) enowStop();
   WiFi.mode(WIFI_STA);
@@ -1951,6 +2005,7 @@ static bool wifiConnect() {
 }
 static void wifiRelease() {
   WiFi.disconnect();
+  netLeave();
   if (g_enowPaused) { g_enowPaused = false; enowStart(g_enowCh); }
   else if (g_enowOn) enowSetCh(g_enowCh);
   if (!g_noProbe) wifiMonStart();

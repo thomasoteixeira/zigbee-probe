@@ -55,16 +55,24 @@ static String hostOf(const String &url) {
   return url.substring(a, b < 0 ? url.length() : b);
 }
 
-// erro legivel: o -1 do HTTPClient costuma ser DNS, TLS sem memoria ou rede
-static String netErr(int code, const String &url) {
+// memoria agora: livre total / maior bloco (o TLS precisa de blocos de ~17 KB)
+static String memStr() {
+  return "mem " + String(ESP.getFreeHeap() / 1024) + "/" + String(ESP.getMaxAllocHeap() / 1024) + "K";
+}
+
+// erro legivel: o -1 do HTTPClient e DNS, TCP ou TLS; o mbedTLS diz qual
+static String netErr(int code, const String &url, WiFiClientSecure &cli) {
   if (code > 0) return "HTTP " + String(code);
   String e = String(HTTPClient::errorToString(code));
   if (code == HTTPC_ERROR_CONNECTION_REFUSED) {
     IPAddress ip;
-    if (!WiFi.hostByName(hostOf(url).c_str(), ip)) e = "DNS falhou (" + hostOf(url) + ")";
-    else e = "nao conectou em " + hostOf(url);
+    if (!WiFi.hostByName(hostOf(url).c_str(), ip)) return "DNS falhou (" + hostOf(url) + ") " + memStr();
+    e = "nao conectou em " + hostOf(url);
   }
-  return e + " heap " + String(ESP.getMaxAllocHeap() / 1024) + "K";
+  char tls[64] = "";
+  int te = cli.lastError(tls, sizeof(tls));
+  if (te) e += " [TLS " + String(te) + " " + tls + "]";
+  return e + " " + memStr();
 }
 
 static void prep(HTTPClient &http, WiFiClientSecure &cli) {
@@ -85,7 +93,7 @@ static bool fetchTextOnce(const String &url, String &out, String &err) {
   prep(http, cli);
   if (!http.begin(cli, url)) { err = "URL invalida"; return false; }
   int code = http.GET();
-  if (code != 200) { err = netErr(code, url); http.end(); return false; }
+  if (code != 200) { err = netErr(code, url, cli); http.end(); return false; }
   out = http.getString();
   http.end();
   if (!out.length()) { err = "resposta vazia"; return false; }
@@ -191,7 +199,7 @@ static bool fetchPart(const Asset &a, const String &url, const String &part, Pro
   if (cb) cb(have ? "retomando" : "conectando", have, a.size);
   int code = http.GET();
   if (code == 200 && have) { SD.remove(part); have = 0; }   // servidor ignorou o Range
-  else if (code != 200 && code != 206) { err = netErr(code, url); http.end(); return false; }
+  else if (code != 200 && code != 206) { err = netErr(code, url, cli); http.end(); return false; }
   File f = SD.open(part, have ? FILE_APPEND : FILE_WRITE);
   if (!f) { err = "nao criou " + part; http.end(); return false; }
   WiFiClient *st = http.getStreamPtr();

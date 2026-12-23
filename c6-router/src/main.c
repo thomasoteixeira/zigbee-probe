@@ -99,7 +99,7 @@
 #include "ha/esp_zigbee_ha_standard.h"
 #include "zcl/esp_zigbee_zcl_ota.h"
 
-#define FW_VER      "0.11.1"
+#define FW_VER      "0.11.2"
 #define LINK_UART   UART_NUM_1
 #define LINK_TX     16      /* XIAO D6 */
 #define LINK_RX     17      /* XIAO D7 */
