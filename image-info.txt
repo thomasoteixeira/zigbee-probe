@@ -1,0 +1,48 @@
+esptool v5.7.0
+Image size: 1519136 bytes
+Detected image type: ESP32-S3
+
+ESP32-S3 Image Header
+=====================
+Image version: 1
+Entry point: 0x40375eac
+Segments: 6
+Flash size: 8MB
+Flash freq: 80m
+Flash mode: DIO
+
+ESP32-S3 Extended Image Header
+==============================
+WP pin: 0xee (disabled)
+Flash pins drive settings: clk_drv: 0x0, q_drv: 0x0, d_drv: 0x0, cs0_drv: 0x0, hd_drv: 0x0, wp_drv: 0x0
+Chip ID: 9 (ESP32-S3)
+Minimal chip revision: v0.0, (legacy min_rev = 0)
+Maximal chip revision: v655.35
+
+Segments Information
+====================
+Segment   Length   Load addr   File offs  Memory types
+-------  -------  ----------  ----------  ------------
+      0  0x46aa8  0x3c120020  0x00000018  DROM
+      1  0x05be8  0x3fc98100  0x00046ac8  BYTE_ACCESSIBLE, MEM_INTERNAL, DRAM
+      2  0x03958  0x40374000  0x0004c6b8  MEM_INTERNAL, IRAM
+      3  0x112618  0x42000020  0x00050018  IROM
+      4  0x10788  0x40377958  0x00162638  MEM_INTERNAL, IRAM
+      5  0x00020  0x5000020c  0x00172dc8  RTC_DATA
+
+ESP32-S3 Image Footer
+=====================
+Checksum: 0x41 (valid)
+Validation hash: b5a1fcd43fb375911ea917b64dc715dced6f7bc5b705db0c51998c13e26662b9 (valid)
+
+Application Information
+=======================
+Project name: arduino-lib-builder
+App version: c26041d
+Compile time: Nov 15 2026 18:14:26
+ELF file SHA256: 57c3797f302e38cd1c56d2d649cca33d950dd59a2d3048671237b3b8873bafac
+ESP-IDF: v5.5.6-436-ga45de8ccca1
+Minimal eFuse block revision: 0.0
+Maximal eFuse block revision: 1.99
+MMU page size: 64 KB
+Secure version: 0
