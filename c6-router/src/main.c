@@ -25,7 +25,12 @@
  *   v0.9.8 (29 bytes): 25 flags (bit0 nota pronta, bit1 proximo salto inferido
  *   pelo vizinho coordenador, sem rota na tabela, bit2 tabela de vizinhos nao
  *   lida agora: valores da leitura anterior) 26 pings tentados na janela
- *   27-28 minutos desde a entrada na rede. Desde a v0.9.8: 3 = filhos end
+ *   27-28 minutos desde a entrada na rede. v0.11.3 (34 bytes): 25 bit3 = LQI
+ *   refeito pelo RSSI e ativo; 29 RSSI do coordenador (int8 dBm, 127 = sem
+ *   quadro dele) 30 LQI de hardware do coordenador (255 = sem) 31 modo do LQI
+ *   (0 hardware, 1 RSSI) 32-33 curva (RSSI min/max, int8). Atributos
+ *   gravaveis 0x0001 lqi_rssi_min (int8) 0x0002 lqi_rssi_max (int8)
+ *   0x0003 lqi_mode (uint8), guardados no NVS. Desde a v0.9.8: 3 = filhos end
  *   device (antes: qualquer filho), 10-11 = 0xffff sem ping respondido,
  *   o ping zera a cada entrada na rede. Nota pronta = 10 min na rede e
  *   5+ pings tentados desde a entrada.
@@ -44,14 +49,16 @@
  *
  * Cabo (UART1 em D6=TX/D7=RX, 460800 8N1) e USB, linhas com "*XX":
  *   Z,ver,estado,ch,pan,short,txdbm,ant,viz,routers,filhos,melhor_lqi,temp_dC,uptime_s,nlme,saidas,
- *     ping_n,ping_ok%,ping_ms,prox_salto,custo,lqi_coord,nota
+ *     ping_n,ping_ok%,ping_ms,prox_salto,custo,lqi_coord,nota,
+ *     rssi_coord,lqi_hw_coord,lqi_modo,lqi_min,lqi_max,quadros (v0.11.3)
  *       a cada 1 s; estado = init|busca|rede (os 7 ultimos campos sao da v0.8)
  *   V,short,ieee,tipo,rel,lqi,rssi,custo,idade
  *       tabela de vizinhos a cada 10 s (e com o comando NBR); tipo C/R/E,
  *       rel P(pai) F(filho) I(irmao) N(nenhum) A(ex-filho)
  *   OK,... / ERR,...
  * Comandos: PING, APP, APP PROBE|APP SONDA, DL, ANT INT|EXT (fica gravado),
- *           NBR, LED 0|1, RESET ZB (sai da rede e procura de novo), KA.
+ *           NBR, LED 0|1, RESET ZB (sai da rede e procura de novo), KA,
+ *           LQI (mostra), LQI HW, LQI RSSI [min max] (v0.11.3, fica gravado).
  *
  * Botao BOOT (GPIO9) segurado 5 s: sai da rede e procura de novo.
  * Botao BOOT 3 toques curtos em ate 3 s: volta para a sonda (APP PROBE), sem
@@ -98,8 +105,10 @@
 #include "esp_zigbee_core.h"
 #include "ha/esp_zigbee_ha_standard.h"
 #include "zcl/esp_zigbee_zcl_ota.h"
+#include "esp_ieee802154.h"
+#include "esp_attr.h"
 
-#define FW_VER      "0.11.2"
+#define FW_VER      "0.11.3"
 #define LINK_UART   UART_NUM_1
 #define LINK_TX     16      /* XIAO D6 */
 #define LINK_RX     17      /* XIAO D7 */
@@ -115,7 +124,12 @@
 #define MAX_NBR     48
 #define CL_TH       0xFC10  /* cluster proprio: telemetria do ZigRouter */
 #define ATTR_STATUS 0x0000  /* octet string com o pacote de estado (v1) */
-#define ST_LEN      29      /* v0.9: versao (22-24); v0.9.8: flags, pings, minutos (25-28) */
+#define ST_LEN      34      /* v0.9: versao (22-24); v0.9.8: flags, pings, minutos (25-28); v0.11.3: LQI (29-33) */
+#define ATTR_LQI_MIN  0x0001  /* int8 dBm: RSSI que vira LQI 0 (gravavel, NVS) */
+#define ATTR_LQI_MAX  0x0002  /* int8 dBm: RSSI que vira LQI 255 */
+#define ATTR_LQI_MODE 0x0003  /* uint8: 0 = LQI do hardware, 1 = LQI pelo RSSI */
+#define LQI_MIN_DEF   (-95)
+#define LQI_MAX_DEF   (-45)
 #define REPORT_S    60      /* report do estado ao coordenador */
 #define PING_S      30      /* ping (ZDO IEEE_addr_req) ao coordenador */
 #define PING_N      10      /* janela de pings para % e latencia */
@@ -282,6 +296,135 @@ static void ant_save(void)
     }
 }
 
+/* ------------------------------------------------------------------ LQI
+ * v0.11.3. O LQI que o hardware do C6 entrega e bem mais baixo que o do
+ * EFR32 (coordenador) no mesmo enlace (C6 diz 25, o coordenador diz 151).
+ * O ZBOSS tira desse LQI o custo de entrada que o router anuncia no Link
+ * Status; o vizinho usa como custo de saida e o enlace fica com o pior dos
+ * dois: LQI baixo = custo ~7 = a malha evita o C6 mesmo ouvindo-o bem.
+ * Aqui o LQI de cada quadro recebido e refeito pelo RSSI, antes de o ZBOSS
+ * ver o quadro: --wrap no esp_ieee802154_receive_done (o driver chama esse
+ * simbolo de dentro da interrupcao; quem o define e a camada de porte do
+ * esp-zigbee-lib) e no transmit_done (LQI do ACK). Os dois lugares onde o
+ * LQI mora sao ajustados: frame_info->lqi (tambem lido por
+ * esp_ieee802154_get_recent_lqi) e o byte depois do RSSI no fim do quadro
+ * (o driver guarda RSSI e LQI no lugar do FCS).
+ * Curva linear: RSSI <= min -> 0, >= max -> 255. Sem bonus: enlace ruim
+ * continua ruim. min/max/modo ficam no NVS e mudam pelo cluster 0xFC10
+ * (atributos 0x0001-0x0003) ou pelo cabo (LQI ...), sem novo build.
+ * Do coordenador (MAC src 0x0000) guarda RSSI e LQI do hardware para a
+ * telemetria: assim da para ver se o problema era escala (RSSI bom, LQI de
+ * hardware baixo) ou recepcao (RSSI ruim).
+ */
+static volatile int8_t  s_lqi_min = LQI_MIN_DEF, s_lqi_max = LQI_MAX_DEF;
+static volatile uint8_t s_lqi_mode = 1;
+static volatile uint32_t s_rx_hook;              /* quadros vistos pelo wrap */
+static volatile int32_t  s_co_rssi_sum, s_co_hw_sum, s_co_n;   /* coord, no segundo */
+static portMUX_TYPE s_lqi_mux = portMUX_INITIALIZER_UNLOCKED;
+
+static IRAM_ATTR uint8_t lqi_from_rssi(int rssi)
+{
+    int lo = s_lqi_min, hi = s_lqi_max;
+    if (hi <= lo) return 0;
+    if (rssi <= lo) return 0;
+    if (rssi >= hi) return 255;
+    return (uint8_t)((rssi - lo) * 255 / (hi - lo));
+}
+
+/* data[0] = tamanho (com os 2 do FCS); data[len-1] = RSSI, data[len] = LQI */
+static IRAM_ATTR void lqi_fix(uint8_t *data, esp_ieee802154_frame_info_t *fi, bool count)
+{
+    if (!data || !fi) return;
+    uint8_t len = data[0] & 0x7f;
+    uint8_t hw = fi->lqi;
+    if (count && len >= 9) {
+        /* origem MAC curta 0x0000 = coordenador (quadro de 1 salto) */
+        uint16_t fcf = data[1] | (data[2] << 8);
+        int dm = (fcf >> 10) & 3, sm = (fcf >> 14) & 3, ft = fcf & 7;
+        int p = 4;                                  /* depois de tamanho, FCF e seq */
+        if (dm == 2) p += 4; else if (dm == 3) p += 10;
+        if (sm && !(fcf & 0x40)) p += 2;
+        if ((ft == 1 || ft == 3) && sm == 2 && p + 1 < len && data[p] == 0 && data[p + 1] == 0) {
+            portENTER_CRITICAL_ISR(&s_lqi_mux);
+            s_co_rssi_sum += fi->rssi;
+            s_co_hw_sum += hw;
+            s_co_n++;
+            portEXIT_CRITICAL_ISR(&s_lqi_mux);
+        }
+        s_rx_hook++;
+    }
+    if (s_lqi_mode != 1) return;
+    uint8_t q = lqi_from_rssi(fi->rssi);
+    fi->lqi = q;
+    if (len >= 2 && len <= 127) data[len] = q;
+}
+
+extern void __real_esp_ieee802154_receive_done(uint8_t *data, esp_ieee802154_frame_info_t *frame_info);
+extern void __real_esp_ieee802154_transmit_done(const uint8_t *frame, const uint8_t *ack,
+                                                esp_ieee802154_frame_info_t *ack_frame_info);
+
+IRAM_ATTR void __wrap_esp_ieee802154_receive_done(uint8_t *data, esp_ieee802154_frame_info_t *frame_info)
+{
+    lqi_fix(data, frame_info, true);
+    __real_esp_ieee802154_receive_done(data, frame_info);
+}
+
+IRAM_ATTR void __wrap_esp_ieee802154_transmit_done(const uint8_t *frame, const uint8_t *ack,
+                                                   esp_ieee802154_frame_info_t *ack_frame_info)
+{
+    lqi_fix((uint8_t *)ack, ack_frame_info, false);
+    __real_esp_ieee802154_transmit_done(frame, ack, ack_frame_info);
+}
+
+static bool lqi_valid(int lo, int hi, int mode)
+{
+    return lo >= -110 && lo <= -50 && hi >= -80 && hi <= -10 && hi - lo >= 10 && (mode == 0 || mode == 1);
+}
+
+static void lqi_load(void)
+{
+    nvs_handle_t h;
+    if (nvs_open("zr", NVS_READONLY, &h) == ESP_OK) {
+        int8_t lo = LQI_MIN_DEF, hi = LQI_MAX_DEF;
+        uint8_t md = 1;
+        nvs_get_i8(h, "lqimin", &lo);
+        nvs_get_i8(h, "lqimax", &hi);
+        nvs_get_u8(h, "lqimode", &md);
+        nvs_close(h);
+        if (lqi_valid(lo, hi, md)) { s_lqi_min = lo; s_lqi_max = hi; s_lqi_mode = md; }
+    }
+}
+
+static void lqi_save(void)
+{
+    nvs_handle_t h;
+    if (nvs_open("zr", NVS_READWRITE, &h) == ESP_OK) {
+        nvs_set_i8(h, "lqimin", s_lqi_min);
+        nvs_set_i8(h, "lqimax", s_lqi_max);
+        nvs_set_u8(h, "lqimode", s_lqi_mode);
+        nvs_commit(h);
+        nvs_close(h);
+    }
+}
+
+/* contexto da pilha (sem trava): espelha a curva nos atributos do 0xFC10 */
+static void lqi_attrs_sync(void)
+{
+    int8_t lo = s_lqi_min, hi = s_lqi_max;
+    uint8_t md = s_lqi_mode;
+    esp_zb_zcl_set_attribute_val(EP, CL_TH, ESP_ZB_ZCL_CLUSTER_SERVER_ROLE, ATTR_LQI_MIN, &lo, false);
+    esp_zb_zcl_set_attribute_val(EP, CL_TH, ESP_ZB_ZCL_CLUSTER_SERVER_ROLE, ATTR_LQI_MAX, &hi, false);
+    esp_zb_zcl_set_attribute_val(EP, CL_TH, ESP_ZB_ZCL_CLUSTER_SERVER_ROLE, ATTR_LQI_MODE, &md, false);
+}
+
+static bool lqi_set(int lo, int hi, int mode)
+{
+    if (!lqi_valid(lo, hi, mode)) return false;
+    s_lqi_min = lo; s_lqi_max = hi; s_lqi_mode = mode;
+    lqi_save();
+    return true;
+}
+
 /* ------------------------------------------------------------- Zigbee */
 static void steer_cb(uint8_t mode)
 {
@@ -441,6 +584,20 @@ static esp_err_t ota_value(const esp_zb_zcl_ota_upgrade_value_message_t *m)
 static esp_err_t action_cb(esp_zb_core_action_callback_id_t id, const void *msg)
 {
     switch (id) {
+    case ESP_ZB_CORE_SET_ATTR_VALUE_CB_ID: {
+        /* Z2M escreveu a curva do LQI no 0xFC10 */
+        const esp_zb_zcl_set_attr_value_message_t *m = msg;
+        if (!m || m->info.cluster != CL_TH || !m->attribute.data.value) return ESP_OK;
+        int lo = s_lqi_min, hi = s_lqi_max, md = s_lqi_mode;
+        if (m->attribute.id == ATTR_LQI_MIN) lo = *(int8_t *)m->attribute.data.value;
+        else if (m->attribute.id == ATTR_LQI_MAX) hi = *(int8_t *)m->attribute.data.value;
+        else if (m->attribute.id == ATTR_LQI_MODE) md = *(uint8_t *)m->attribute.data.value;
+        else return ESP_OK;
+        if (lqi_set(lo, hi, md)) outf("OK,LQI %s %d %d (Zigbee)", md ? "RSSI" : "HW", lo, hi);
+        else outf("ERR,LQI invalido (Zigbee): %d %d %d, fica %d %d %d", lo, hi, md, s_lqi_min, s_lqi_max, s_lqi_mode);
+        lqi_attrs_sync();
+        return ESP_OK;
+    }
     case ESP_ZB_CORE_OTA_UPGRADE_VALUE_CB_ID:
         return ota_value((const esp_zb_zcl_ota_upgrade_value_message_t *)msg);
     case ESP_ZB_CORE_OTA_UPGRADE_QUERY_IMAGE_RESP_CB_ID: {
@@ -495,6 +652,13 @@ static void zb_task(void *arg)
     esp_zb_attribute_list_t *th = esp_zb_zcl_attr_list_create(CL_TH);
     esp_zb_custom_cluster_add_custom_attr(th, ATTR_STATUS, ESP_ZB_ZCL_ATTR_TYPE_OCTET_STRING,
                                           ESP_ZB_ZCL_ATTR_ACCESS_READ_ONLY | ESP_ZB_ZCL_ATTR_ACCESS_REPORTING, st0);
+    /* curva do LQI (v0.11.3), gravavel pelo Z2M */
+    static int8_t a_lo, a_hi;
+    static uint8_t a_md;
+    a_lo = s_lqi_min; a_hi = s_lqi_max; a_md = s_lqi_mode;
+    esp_zb_custom_cluster_add_custom_attr(th, ATTR_LQI_MIN, ESP_ZB_ZCL_ATTR_TYPE_S8, ESP_ZB_ZCL_ATTR_ACCESS_READ_WRITE, &a_lo);
+    esp_zb_custom_cluster_add_custom_attr(th, ATTR_LQI_MAX, ESP_ZB_ZCL_ATTR_TYPE_S8, ESP_ZB_ZCL_ATTR_ACCESS_READ_WRITE, &a_hi);
+    esp_zb_custom_cluster_add_custom_attr(th, ATTR_LQI_MODE, ESP_ZB_ZCL_ATTR_TYPE_U8, ESP_ZB_ZCL_ATTR_ACCESS_READ_WRITE, &a_md);
     esp_zb_cluster_list_add_custom_cluster(cl, th, ESP_ZB_ZCL_CLUSTER_SERVER_ROLE);
     /* OTA Upgrade cliente (v0.10): o Z2M atualiza pela aba OTA */
     esp_zb_ota_cluster_cfg_t ocfg = {
@@ -636,6 +800,26 @@ static void telem_task(void *arg)
             if (s_nbr[i].rel == 1 && s_nbr[i].type == 2) kids++;   /* filho end device */
         }
 
+        /* RSSI e LQI do hardware dos quadros do coordenador (media ~1 min) */
+        static int32_t co_rssi16 = 0, co_hw16 = 0;   /* x16 */
+        static int64_t co_last = 0;
+        {
+            int32_t rs, hs, cn;
+            portENTER_CRITICAL(&s_lqi_mux);
+            rs = s_co_rssi_sum; hs = s_co_hw_sum; cn = s_co_n;
+            s_co_rssi_sum = s_co_hw_sum = s_co_n = 0;
+            portEXIT_CRITICAL(&s_lqi_mux);
+            if (cn) {
+                int32_t r16 = rs * 16 / cn, h16 = hs * 16 / cn;
+                if (!co_last || now - co_last > 120000000LL) { co_rssi16 = r16; co_hw16 = h16; }
+                else { co_rssi16 += (r16 - co_rssi16) / 8; co_hw16 += (h16 - co_hw16) / 8; }
+                co_last = now;
+            }
+        }
+        bool co_ok = co_last && now - co_last <= 300000000LL;   /* 5 min sem quadro = desconhecido */
+        int co_rssi = co_ok ? (co_rssi16 - 8) / 16 : 127;      /* arredonda (negativo) */
+        int co_hw = co_ok ? (co_hw16 + 8) / 16 : -1;
+
         /* proximo salto ate o coordenador e o custo desse link */
         uint16_t nh = 0xffff;
         if (s_state == 2 && esp_zb_lock_acquire(pdMS_TO_TICKS(500))) {
@@ -693,7 +877,12 @@ static void telem_task(void *arg)
             if (!pok) { q[10] = 0xff; q[11] = 0xff; }      /* sem resposta: latencia desconhecida */
             uint32_t in_s = s_join_t ? (uint32_t)((now - s_join_t) / 1000000) : 0;
             uint32_t in_min = in_s / 60 > 65535 ? 65535 : in_s / 60;
-            q[25] = (in_s >= 600 && pn >= 5 ? 1 : 0) | (inferred ? 2 : 0) | (stale ? 4 : 0);
+            q[25] = (in_s >= 600 && pn >= 5 ? 1 : 0) | (inferred ? 2 : 0) | (stale ? 4 : 0) |
+                    (s_lqi_mode == 1 && s_rx_hook ? 8 : 0);
+            /* v0.11.3: 29 RSSI do coord (int8, 127 = sem quadro) 30 LQI de hardware do coord
+               (255 = sem) 31 modo do LQI 32-33 curva (RSSI min/max, int8) */
+            q[29] = (uint8_t)(int8_t)co_rssi; q[30] = co_hw < 0 ? 255 : co_hw > 254 ? 254 : co_hw;
+            q[31] = s_lqi_mode; q[32] = (uint8_t)s_lqi_min; q[33] = (uint8_t)s_lqi_max;
             q[26] = pn;
             q[27] = in_min & 0xff; q[28] = in_min >> 8;
             {   /* versao do firmware: o converter atualiza o softwareBuildID do Z2M */
@@ -739,10 +928,11 @@ static void telem_task(void *arg)
             esp_zb_lock_release();
         }
         outf("Z," FW_VER ",%s,%u,%04x,%04x,%d,%s,%d,%d,%d,%d,%d,%" PRIu32 ",%" PRIu32 ",%" PRIu32
-             ",%d,%d,%" PRIu32 ",%04x,%d,%d,%d",
+             ",%d,%d,%" PRIu32 ",%04x,%d,%d,%d,%d,%d,%s,%d,%d,%" PRIu32,
              stn[s_state], ch, pan, sa, tx, s_ant_ext ? "EXT" : "INT", n < 0 ? 0 : n, routers, kids, best,
              s_temp_dc, (uint32_t)(now / 1000000), s_nlme, s_leaves,
-             pn, ok_pct == 255 ? -1 : ok_pct, avg_ms, nh, cost, coord_lqi, sc);
+             pn, ok_pct == 255 ? -1 : ok_pct, avg_ms, nh, cost, coord_lqi, sc,
+             co_ok ? co_rssi : 0, co_hw, s_lqi_mode ? "RSSI" : "HW", s_lqi_min, s_lqi_max, s_rx_hook);
         if (n > 0 && (s_want_nbr || now - last_v > 10000000)) {
             last_v = now;
             s_want_nbr = false;
@@ -854,6 +1044,15 @@ static void handle_cmd(char *line)
         outf("OK,ANT %s", s_ant_ext ? "EXT" : "INT");
     } else if (!strcmp(line, "NBR")) {
         s_want_nbr = true;
+    } else if (!strcmp(line, "LQI") || !strncmp(line, "LQI ", 4)) {
+        int lo = s_lqi_min, hi = s_lqi_max, md = s_lqi_mode, ok = 1;
+        if (!strcmp(line, "LQI HW")) md = 0;
+        else if (!strcmp(line, "LQI RSSI")) md = 1;
+        else if (!strncmp(line, "LQI RSSI ", 9)) { md = 1; ok = sscanf(line + 9, "%d %d", &lo, &hi) == 2; }
+        else if (line[3]) ok = 0;
+        if (line[3] && !(ok && lqi_set(lo, hi, md))) { outf("ERR,LQI HW | LQI RSSI [min max] (min -110..-50, max -80..-10)"); return; }
+        if (line[3] && esp_zb_lock_acquire(pdMS_TO_TICKS(1000))) { lqi_attrs_sync(); esp_zb_lock_release(); }
+        outf("OK,LQI %s %d %d (quadros %" PRIu32 ")", s_lqi_mode ? "RSSI" : "HW", s_lqi_min, s_lqi_max, s_rx_hook);
     } else if (!strncmp(line, "LED ", 4)) {
         s_led_en = line[4] == '1';
         outf("OK,LED %d", s_led_en);
@@ -950,6 +1149,7 @@ void app_main(void)
     gpio_config(&bi);
     gpio_set_level(RF_SW_EN, 0);
     ant_load();
+    lqi_load();
     set_antenna(s_ant_ext);
     led_set(false);
 

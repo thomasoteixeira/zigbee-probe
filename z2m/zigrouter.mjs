@@ -14,6 +14,11 @@
 //   v0.9.8 (29 bytes): 25 flags (bit0 nota pronta, bit1 proximo salto inferido,
 //   bit2 vizinhos da leitura anterior)  26 pings tentados  27-28 minutos na rede;
 //   3 = filhos end device; 10-11 = 0xffff sem ping respondido.
+//   v0.11.3 (34 bytes): 25 bit3 = LQI refeito pelo RSSI e ativo; 29 RSSI do
+//   coordenador (int8 dBm, 127 = sem quadro) 30 LQI de hardware do coordenador
+//   (255 = sem) 31 modo do LQI (0 hardware, 1 RSSI) 32-33 curva RSSI min/max.
+//   Atributos gravaveis 0x0001 lqiRssiMin, 0x0002 lqiRssiMax (int8 dBm),
+//   0x0003 lqiMode (0 hardware, 1 RSSI): ficam no NVS do router.
 // Tamanhos aceitos: 22, 25 e 29+. Outro tamanho = report ignorado.
 //
 // O Z2M so le o swBuildId do Basic na entrevista: com a versao no status o
@@ -31,6 +36,35 @@ import * as exposes from 'zigbee-herdsman-converters/lib/exposes';
 
 const e = exposes.presets;
 const ea = exposes.access;
+
+const fzLqiCurve = {
+    cluster: 'thZigRouter',
+    type: ['attributeReport', 'readResponse'],
+    convert: (model, msg) => {
+        const d = msg.data;
+        const out = {};
+        if (d.lqiRssiMin !== undefined) out.lqi_rssi_min = d.lqiRssiMin;
+        if (d.lqiRssiMax !== undefined) out.lqi_rssi_max = d.lqiRssiMax;
+        if (d.lqiMode !== undefined) out.lqi_mode = d.lqiMode === 1 ? 'rssi' : 'hw';
+        return Object.keys(out).length ? out : undefined;
+    },
+};
+
+// v0.11.3: curva do LQI gravavel (sem novo build). O router confere os
+// limites (min -110..-50, max -80..-10, max - min >= 10) e ignora o resto.
+const tzLqiCurve = {
+    key: ['lqi_rssi_min', 'lqi_rssi_max', 'lqi_mode'],
+    convertSet: async (entity, key, value) => {
+        const attr = {lqi_rssi_min: 'lqiRssiMin', lqi_rssi_max: 'lqiRssiMax', lqi_mode: 'lqiMode'}[key];
+        const v = key === 'lqi_mode' ? (value === 'rssi' ? 1 : 0) : Number(value);
+        await entity.write('thZigRouter', {[attr]: v});
+        return {state: {[key]: value}};
+    },
+    convertGet: async (entity, key) => {
+        const attr = {lqi_rssi_min: 'lqiRssiMin', lqi_rssi_max: 'lqiRssiMax', lqi_mode: 'lqiMode'}[key];
+        await entity.read('thZigRouter', [attr]);
+    },
+};
 
 const fzStatus = {
     cluster: 'thZigRouter',
@@ -62,6 +96,15 @@ const fzStatus = {
             if (ms === 0xffff) noReply = true;
         } else {
             out.candidate_score_ready = up >= 600 && b[9] !== 255;
+        }
+        if (b.length >= 34) {
+            const rs = b.readInt8(29);
+            out.coordinator_rssi = rs === 127 ? null : rs;
+            out.coordinator_lqi_hw = b[30] === 255 ? null : b[30];
+            out.lqi_mode = b[31] === 1 ? 'rssi' : 'hw';
+            out.lqi_rssi_min = b.readInt8(32);
+            out.lqi_rssi_max = b.readInt8(33);
+            out.lqi_fix_active = (b[25] & 8) === 8;
         }
         return {
             ...out,
@@ -99,6 +142,9 @@ export default {
             ID: 0xfc10,
             attributes: {
                 status: {name: 'status', ID: 0x0000, type: Zcl.DataType.OCTET_STR},
+                lqiRssiMin: {name: 'lqiRssiMin', ID: 0x0001, type: Zcl.DataType.INT8},
+                lqiRssiMax: {name: 'lqiRssiMax', ID: 0x0002, type: Zcl.DataType.INT8},
+                lqiMode: {name: 'lqiMode', ID: 0x0003, type: Zcl.DataType.UINT8},
             },
             commands: {},
             commandsResponse: {},
@@ -113,7 +159,8 @@ export default {
             }],
         },
     ],
-    fromZigbee: [fzStatus],
+    fromZigbee: [fzStatus, fzLqiCurve],
+    toZigbee: [tzLqiCurve],
     exposes: [
         e.numeric('candidate_score', ea.STATE).withValueMin(0).withValueMax(100)
             .withDescription('Nota do ponto (40 malha + 30 redundancia + 20 ping + 10 custo)'),
@@ -139,6 +186,18 @@ export default {
             .withDescription('Tabela de vizinhos nao lida agora: valores da leitura anterior (0.9.8+)'),
         e.numeric('ping_attempts', ea.STATE).withDescription('Pings tentados na janela desde a entrada na rede (0.9.8+)'),
         e.numeric('minutes_in_network', ea.STATE).withUnit('min').withDescription('Minutos desde a ultima entrada na rede (0.9.8+)'),
+        e.numeric('coordinator_rssi', ea.STATE).withUnit('dBm')
+            .withDescription('RSSI dos quadros do coordenador (null = nao ouviu nos ultimos 5 min) (0.11.3+)'),
+        e.numeric('coordinator_lqi_hw', ea.STATE)
+            .withDescription('LQI do coordenador como o hardware do C6 mede, antes da correcao (0.11.3+)'),
+        e.binary('lqi_fix_active', ea.STATE, true, false)
+            .withDescription('LQI refeito pelo RSSI e vendo quadros (0.11.3+)'),
+        e.enum('lqi_mode', ea.ALL, ['rssi', 'hw'])
+            .withDescription('rssi = LQI pela curva do RSSI (padrao 0.11.3); hw = LQI do hardware do C6'),
+        e.numeric('lqi_rssi_min', ea.ALL).withUnit('dBm').withValueMin(-110).withValueMax(-50)
+            .withDescription('RSSI que vira LQI 0 (padrao -95)'),
+        e.numeric('lqi_rssi_max', ea.ALL).withUnit('dBm').withValueMin(-80).withValueMax(-10)
+            .withDescription('RSSI que vira LQI 255 (padrao -45)'),
         e.numeric('tx_power', ea.STATE).withUnit('dBm'),
         e.text('antenna', ea.STATE),
     ],

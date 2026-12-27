@@ -69,6 +69,25 @@ jobs:
         working-directory: c6-router
         run: pio run 2>&1 | tee ../build-c6-router.log; exit ${PIPESTATUS[0]}
 
+      - name: Confere o LQI pelo RSSI no router (v0.11.3)
+        run: |
+          set -e
+          T=$(ls -d ~/.platformio/packages/toolchain-riscv32-esp/bin)
+          E=c6-router/.pio/build/xiao_c6_router/firmware.elf
+          M=c6-router/.pio/build/xiao_c6_router/firmware.map
+          echo "quem define esp_ieee802154_receive_done / transmit_done (o __real_):"
+          grep -B1 -A2 -E "^ *\.(text|iram1)[^ ]*\.esp_ieee802154_(receive|transmit)_done" $M | head -30 || true
+          $T/riscv32-esp-elf-nm $E | grep -E "esp_ieee802154_(receive|transmit)_done" || true
+          $T/riscv32-esp-elf-objdump -d $E > /tmp/router.dis
+          echo "chamadas ao wrap:"
+          grep -E "(jal|j|jalr|call|tail)[^<]*<__wrap_esp_ieee802154_receive_done>" /tmp/router.dis | head
+          N=$(grep -cE "^[^:]+:.*(jal|call|tail)[^<]*<__wrap_esp_ieee802154_receive_done>" /tmp/router.dis || true)
+          echo "chamadas ao __wrap_esp_ieee802154_receive_done: $N"
+          test "$N" -ge 1
+          N2=$(grep -cE "^[^:]+:.*(jal|call|tail)[^<]*<esp_ieee802154_receive_done>" /tmp/router.dis || true)
+          echo "chamadas diretas que escaparam do wrap (fora o __wrap_): $N2"
+          grep -B30 -E "(jal|call|tail)[^<]*<esp_ieee802154_receive_done>" /tmp/router.dis | grep -E "^[0-9a-f]+ <" | tail -3 || true
+
       - name: Confere versoes e rollback (v0.10)
         run: |
           set -e
