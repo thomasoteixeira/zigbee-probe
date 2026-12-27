@@ -1,0 +1,13 @@
+zigbee-field 1
+version 0.11.3
+tag zigbee-field-v0.11.3
+dir v0.11.3
+file 1aeec34d692f100ae4c2b7936676e17e21147e5dd43d290ff175495c94f5f069 866992 C6-zigprobe-app.bin
+file 2811b59bf59d572150a37d257d86e068468e6525bf646e061dde0bdc053baa64 998064 C6-zigprobe-gravar-pelo-Mac-0x0.bin
+file 42e80d00045df6ae919f7537aaeebd76d6c4fec5cbcbf0078e7e16f47d700839 618480 C6-zigrouter-0x1A0000.bin
+file 0b4279dd3a680dae4e689af4db9e03e8cc5162469c837e107e794e1944ecdd89 2322416 C6-zigrouter-completo-0x0.bin
+file 5696e987dca3b10b2b010921b034d3bba3e5c2e16c6293f932ca29d11c350a32 749552 C6-zigrouter-final-0x0.bin
+file e9d69eae1d528f3241c41f08f0c40b3f60f092c600f2a6b08b4c2c282e21a39b 571488 CARDPUTER-TESTE1-hello.bin
+file 70c3880fbc7ea5091070f42b8ce0311255078cf9c5daa3c54094e9b19196c095 1241984 CARDPUTER-TESTE2-perifericos.bin
+file ccb4ebb730675dc4aea21f45bcd2fee30debc7e66dec77509e36422f82f5ad25 1590480 CARDPUTER-zigbee-field-completo-esptool-0x0.bin
+file 12add782f35fd94e8bc35ab84989bcd58c3609ac8b2484f2fe6d8dee8dec7564 1524944 CARDPUTER-zigbee-field.bin
